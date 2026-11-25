@@ -32,6 +32,7 @@ MeetRec notices when a call starts, offers to record it, and writes two separate
 - **Two separate tracks.** Your microphone and the system audio go into separate WAV files. You and the other side never overlap.
 - **Screen video when you want it.** A button next to Start recording turns on recording of the meeting window, any window or a whole monitor, picked from thumbnails. You can switch the window or the microphone mid-recording. The video sits next to the audio as `<base>.screen.mp4`. Needs macOS 15 or later; on Windows only the whole screen is recorded.
 - **Mute your microphone mid-call.** Noisy around you? Click the microphone next to its meter, or use the menu bar item. Your track gets silence for that stretch and stays in sync with the other one; the system audio keeps recording.
+- **Speaker names from Google Meet.** With the Chrome extension ([`extension/meet`](extension/meet/README.md)) the transcript says “Ivan Petrov” instead of “Others (2)”: the extension sees whose tile Meet highlights, and MeetRec matches that to the voices. No bot joins the call. macOS only for now.
 - **Stays out of the way.** An icon in the menu bar, a global shortcut, monthly folders, renaming, per-device microphone choice.
 
 ## What makes it different

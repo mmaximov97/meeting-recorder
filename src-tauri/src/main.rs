@@ -12,6 +12,7 @@ mod delete;
 mod i18n;
 mod imbalance;
 mod local;
+mod meet_names;
 mod rename;
 mod retention;
 mod screen;
@@ -2106,7 +2107,12 @@ async fn run_transcription(folder: Option<String>, base: String, app: AppHandle)
 
     emit_transcribe_progress(app, folder, base, "merging");
     let mic = mic.unwrap_or_default();
-    let sys = sys.unwrap_or_default();
+    let mut sys = sys.unwrap_or_default();
+    // Имена собеседников из Google Meet, если расширение что-то видело в
+    // секунды этой записи (см. `meet_names.rs`). Нет — «Собеседники (N)».
+    if let Some(named) = meet_names::name_others(&dir.join(format!("{base}.meta.json")), &sys_path, &mut sys) {
+        log::info!("{base}: имена из Google Meet у {named} из {} реплик", sys.segments.len());
+    }
     let mut md = transcribe::merge_markdown(&mic, &sys);
     // Частичный отказ — не теряем то, что получилось, но явно помечаем,
     // какая дорожка не удалась (см. Global Constraints и дизайн).
@@ -2232,6 +2238,15 @@ async fn дорожка_целиком(
 }
 
 fn main() {
+    // Chrome запустил нас хостом расширения для Google Meet (`meet_names.rs`):
+    // принять события и выйти. Раньше всего остального — без окна, трея,
+    // захвата звука и второго экземпляра в Dock.
+    let args: Vec<String> = std::env::args().collect();
+    if meet_names::is_host_invocation(&args) {
+        meet_names::run_host();
+        return;
+    }
+
     let (tx, rx) = channel::<Ctl>();
     let tray_tx = tx.clone();
     // Один счётчик на весь процесс: команда и аудио-поток обязаны видеть одно
@@ -2350,6 +2365,16 @@ fn main() {
             // есть явная активация, которая работает одинаково у обеих политик.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+            // Прописать MeetRec хостом расширения для Google Meet. Каждый
+            // запуск: приложение могли перенести или обновить, а путь в
+            // манифесте браузера должен вести на текущее. Файлы — не повод
+            // задерживать окно, поэтому отдельным потоком.
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| match meet_names::register_host() {
+                Ok(browsers) => log::info!("Google Meet: хост расширения прописан для {browsers:?}"),
+                Err(e) => log::warn!("Google Meet: хост расширения не прописан: {e}"),
+            });
 
             let handle = app.handle().clone();
 

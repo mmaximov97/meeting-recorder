@@ -497,7 +497,7 @@ mod tests {
         TrackResult {
             segments: items
                 .iter()
-                .map(|&(start, text)| Segment { start, label, text: text.to_string(), speaker: None })
+                .map(|&(start, text)| Segment { start, label, text: text.to_string(), speaker: None, end: None, name: None })
                 .collect(),
             text: items.iter().map(|i| i.1).collect::<Vec<_>>().join(" "),
         }

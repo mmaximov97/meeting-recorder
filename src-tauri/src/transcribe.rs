@@ -71,6 +71,13 @@ pub struct Segment {
     /// на GPU. `None` — либо диаризация не запускалась/не уместилась, либо
     /// шлюз её не прислал.
     pub speaker: Option<String>,
+    /// Конец реплики, если сервер его прислал. Нужен только сопоставлению с
+    /// Google Meet (`meet_names::assign_names`): без него длина реплики
+    /// оценивается по началу следующей.
+    pub end: Option<f64>,
+    /// Имя говорящего из Google Meet (`meet_names::assign_names`). Есть —
+    /// пишется вместо «Собеседники (N)».
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -201,6 +208,8 @@ struct JobResult {
 #[derive(Deserialize)]
 struct RawSegment {
     start: f64,
+    #[serde(default)]
+    end: Option<f64>,
     text: String,
     #[serde(default)]
     speaker: Option<String>,
@@ -224,7 +233,7 @@ pub fn parse_job_response(body: &str, label: Label) -> Result<JobOutcome, Transc
             let segments = result
                 .segments
                 .into_iter()
-                .map(|s| Segment { start: s.start, label, text: s.text, speaker: s.speaker })
+                .map(|s| Segment { start: s.start, label, text: s.text, speaker: s.speaker, end: s.end, name: None })
                 .collect();
             Ok(JobOutcome::Succeeded(TrackResult { segments, text: result.text }))
         }
@@ -549,9 +558,12 @@ fn tail_block(label: Label, track: &TrackResult) -> Option<String> {
 /// Порядок появления, а не алфавит и не что-то ещё: это единственный критерий,
 /// который не требует ничего сверх самих сегментов, и он же читается
 /// естественно — кто заговорил первым, тот и «собеседник 1».
+///
+/// Реплики с именем из Google Meet не нумеруются: номер нужен, чтобы отличать
+/// безымянных между собой, а у названного уже есть имя.
 fn speaker_numbers(track: &TrackResult) -> HashMap<&str, usize> {
     let mut numbers = HashMap::new();
-    for s in &track.segments {
+    for s in track.segments.iter().filter(|s| s.name.is_none()) {
         if let Some(sp) = s.speaker.as_deref() {
             let next = numbers.len() + 1;
             numbers.entry(sp).or_insert(next);
@@ -569,12 +581,28 @@ fn speaker_numbers(track: &TrackResult) -> HashMap<&str, usize> {
 /// шлюз мог вернуть один и тот же `SPEAKER_00` на все сегменты, и это не
 /// повод писать «Собеседники (1)» так, будто есть кто-то ещё.
 fn segment_label(s: &Segment, numbers: &HashMap<&str, usize>) -> String {
+    if let Some(name) = &s.name {
+        return escape_markdown(name);
+    }
     if numbers.len() > 1 {
         if let Some(n) = s.speaker.as_deref().and_then(|sp| numbers.get(sp)) {
             return format!("{} ({n})", s.label.title());
         }
     }
     s.label.title().to_string()
+}
+
+/// Имя из Google Meet стоит внутри `_…_`: подчёркивание или звёздочка в нём
+/// сломали бы разметку строки.
+fn escape_markdown(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '_' | '*' | '[' | ']' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn merge_markdown(mic: &TrackResult, system: &TrackResult) -> String {
@@ -708,11 +736,11 @@ mod tests {
     }
 
     fn seg(start: f64, label: Label, text: &str) -> Segment {
-        Segment { start, label, text: text.to_string(), speaker: None }
+        Segment { start, label, text: text.to_string(), speaker: None, end: None, name: None }
     }
 
     fn seg_sp(start: f64, label: Label, speaker: &str, text: &str) -> Segment {
-        Segment { start, label, text: text.to_string(), speaker: Some(speaker.to_string()) }
+        Segment { start, label, text: text.to_string(), speaker: Some(speaker.to_string()), end: None, name: None }
     }
 
     #[test]
@@ -778,6 +806,53 @@ mod tests {
             md.contains("_Собеседники (1)_ снова первый"),
             "повторное появление того же SPEAKER_02 обязано получить тот же номер: {md}"
         );
+    }
+
+    fn назван(mut s: Segment, имя: &str) -> Segment {
+        s.name = Some(имя.to_string());
+        s
+    }
+
+    #[test]
+    fn имя_из_meet_пишется_вместо_собеседника() {
+        let system = TrackResult {
+            segments: vec![
+                назван(seg_sp(0.0, Label::Others, "SPEAKER_00", "привет"), "Иван Петров"),
+                seg_sp(1.0, Label::Others, "SPEAKER_01", "добрый день"),
+            ],
+            text: String::new(),
+        };
+        let md = merge_markdown(&TrackResult::default(), &system);
+        assert!(md.contains("_Иван Петров_ привет"), "{md}");
+        assert!(
+            md.contains("_Собеседники_ добрый день"),
+            "безымянный остался один — номер ему не нужен: {md}"
+        );
+    }
+
+    #[test]
+    fn безымянные_нумеруются_между_собой() {
+        let system = TrackResult {
+            segments: vec![
+                назван(seg_sp(0.0, Label::Others, "SPEAKER_00", "я Иван"), "Иван"),
+                seg_sp(1.0, Label::Others, "SPEAKER_01", "первый безымянный"),
+                seg_sp(2.0, Label::Others, "SPEAKER_02", "второй безымянный"),
+            ],
+            text: String::new(),
+        };
+        let md = merge_markdown(&TrackResult::default(), &system);
+        assert!(md.contains("_Собеседники (1)_ первый безымянный"), "{md}");
+        assert!(md.contains("_Собеседники (2)_ второй безымянный"), "{md}");
+    }
+
+    #[test]
+    fn разметка_в_имени_экранируется() {
+        let system = TrackResult {
+            segments: vec![назван(seg(0.0, Label::Others, "текст"), "ivan_petrov *dev*")],
+            text: String::new(),
+        };
+        let md = merge_markdown(&TrackResult::default(), &system);
+        assert!(md.contains(r"_ivan\_petrov \*dev\*_ текст"), "{md}");
     }
 
     /// Нумерация считается по дорожке отдельно: два голоса на system не

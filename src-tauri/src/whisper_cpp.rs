@@ -11,7 +11,7 @@ use crate::transcribe::{Label, Segment, TrackResult, TranscribeError, POLL_DEADL
 use serde::Deserialize;
 use std::path::Path;
 
-/// Ровно те поля `verbose_json`, что нужны. Остальное (`id`, `end`, `tokens`,
+/// Ровно те поля `verbose_json`, что нужны. Остальное (`id`, `tokens`,
 /// `language`, вероятности языков) не читается.
 #[derive(Deserialize)]
 struct Response {
@@ -25,6 +25,8 @@ struct Response {
 struct RawSegment {
     /// `Option`: сервер, запущенный с `-nt`/`--no-timestamps`, поля не шлёт.
     start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
     text: String,
 }
 
@@ -43,7 +45,7 @@ pub fn parse_response(body: &str, label: Label) -> Result<TrackResult, Transcrib
         let Some(start) = s.start else {
             return Err(TranscribeError::NoTimestamps);
         };
-        segments.push(Segment { start, label, text: s.text.trim().to_string(), speaker: None });
+        segments.push(Segment { start, label, text: s.text.trim().to_string(), speaker: None, end: s.end, name: None });
     }
     Ok(TrackResult { segments, text: resp.text.trim().to_string() })
 }

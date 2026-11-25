@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --ok: #1a7f37; --warn: #b7791f; --line: #e5e5ea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #98989d; --ok: #3fb950; --warn: #e3b341; --line: #38383a; }
+  }
+  body { margin: 0; padding: 12px 14px; width: 280px; background: var(--bg); color: var(--fg);
+         font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  h1 { font-size: 13px; margin: 0 0 8px; }
+  .row { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--muted); transform: translateY(-1px); }
+  .ok .dot { background: var(--ok); }
+  .warn .dot { background: var(--warn); }
+  .hint { color: var(--muted); font-size: 12px; margin: 2px 0 0 16px; }
+  ul { list-style: none; padding: 0; margin: 8px 0 0; border-top: 1px solid var(--line); }
+  li { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .talk { color: var(--ok); font-weight: 600; }
+  .me { color: var(--muted); }
+</style>
+</head>
+<body>
+  <h1>MeetRec — имена в Google Meet</h1>
+  <div id="app" class="row"><span class="dot"></span><span id="app-text">Проверяю MeetRec…</span></div>
+  <div id="app-hint" class="hint" hidden></div>
+  <div id="meet" class="row"><span class="dot"></span><span id="meet-text">Смотрю вкладку…</span></div>
+  <div id="meet-hint" class="hint" hidden></div>
+  <ul id="people" hidden></ul>
+  <script src="popup.js"></script>
+</body>
+</html>

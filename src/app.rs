@@ -90,7 +90,13 @@ pub trait SinkFactory {
     ///
     /// `mic_muted_sec` — сколько секунд микрофон был выключен человеком (см.
     /// `App::set_mic_muted`); ноль — не выключался.
-    fn write_meta(&self, _dir: &Path, _base: &str, _duration_sec: u32, _mic_muted_sec: u32) {}
+    ///
+    /// `ended_ms` — когда запись закончилась, миллисекунды Unix-времени; ноль —
+    /// не писать. По нему и длине WAV расшифровка находит, что в те же секунды
+    /// показывал Google Meet (`meet_names.rs` в GUI). Конец, а не начало:
+    /// при автозаписи файл начинается с кольцевого буфера, а не с момента
+    /// детекта, и только «конец минус длина дорожки» даёт настоящее начало.
+    fn write_meta(&self, _dir: &Path, _base: &str, _duration_sec: u32, _mic_muted_sec: u32, _ended_ms: i64) {}
 }
 
 /// Что оркестратору нужно от захвата: взять микрофон, отпустить микрофон,
@@ -207,12 +213,15 @@ impl SinkFactory for WavSinks {
     /// `close_sinks`: файл-спутник вспомогательный, а не часть контракта
     /// «запись состоялась». Не записался — список записей продолжит считать
     /// длительность по размеру WAV, как до этой задачи.
-    fn write_meta(&self, dir: &Path, base: &str, duration_sec: u32, mic_muted_sec: u32) {
-        let content = if mic_muted_sec > 0 {
-            format!(r#"{{"v":1,"duration_sec":{duration_sec},"mic_muted_sec":{mic_muted_sec}}}"#)
-        } else {
-            format!(r#"{{"v":1,"duration_sec":{duration_sec}}}"#)
-        };
+    fn write_meta(&self, dir: &Path, base: &str, duration_sec: u32, mic_muted_sec: u32, ended_ms: i64) {
+        let mut content = format!(r#"{{"v":1,"duration_sec":{duration_sec}"#);
+        if mic_muted_sec > 0 {
+            content.push_str(&format!(r#","mic_muted_sec":{mic_muted_sec}"#));
+        }
+        if ended_ms > 0 {
+            content.push_str(&format!(r#","ended_ms":{ended_ms}"#));
+        }
+        content.push('}');
         if let Err(e) = std::fs::write(dir.join(format!("{base}.meta.json")), content) {
             log::warn!("не удалось записать {base}.meta.json: {e}");
         }
@@ -1363,7 +1372,7 @@ impl App {
                 let dir = month_dir(&self.root, self.started);
                 let duration = elapsed_seconds(self.started, Local::now());
                 let muted = muted_seconds(self.mic_muted_samples);
-                self.sinks.write_meta(&dir, base, duration, muted);
+                self.sinks.write_meta(&dir, base, duration, muted, Local::now().timestamp_millis());
             }
         }
         self.mic_muted = false;
@@ -1872,7 +1881,7 @@ mod tests {
         /// Реального файла не пишет — только фиксирует вызов в журнале, тем же
         /// приёмом, что и `create`/`Sink::write`, чтобы тесты `App` проверяли
         /// факт и содержимое вызова, не трогая диск.
-        fn write_meta(&self, _dir: &Path, base: &str, duration_sec: u32, mic_muted_sec: u32) {
+        fn write_meta(&self, _dir: &Path, base: &str, duration_sec: u32, mic_muted_sec: u32, _ended_ms: i64) {
             self.журнал
                 .borrow_mut()
                 .push(format!("meta:{base}:{duration_sec}"));
@@ -3504,7 +3513,10 @@ mod tests {
         );
         let число = content
             .trim_start_matches(r#"{"v":1,"duration_sec":"#)
-            .trim_end_matches('}');
+            .split([',', '}'])
+            .next()
+            .unwrap_or_default();
+        assert!(content.contains(r#""ended_ms":"#), "настоящая запись помнит, когда кончилась: {content}");
         assert!(
             число.parse::<u32>().is_ok(),
             "длительность не число: {content}"
@@ -3704,8 +3716,8 @@ mod tests {
     #[test]
     fn meta_json_с_выключенным_микрофоном_несёт_его_секунды() {
         let dir = ScratchDir::new("meta-muted");
-        WavSinks.write_meta(&dir, "встреча", 600, 42);
-        WavSinks.write_meta(&dir, "обычная", 600, 0);
+        WavSinks.write_meta(&dir, "встреча", 600, 42, 0);
+        WavSinks.write_meta(&dir, "обычная", 600, 0, 0);
         assert_eq!(
             std::fs::read_to_string(dir.join("встреча.meta.json")).expect("meta с выключением"),
             r#"{"v":1,"duration_sec":600,"mic_muted_sec":42}"#
@@ -3714,6 +3726,16 @@ mod tests {
             std::fs::read_to_string(dir.join("обычная.meta.json")).expect("обычная meta"),
             r#"{"v":1,"duration_sec":600}"#,
             "без выключения формат прежний"
+        );
+    }
+
+    #[test]
+    fn meta_json_помнит_конец_записи() {
+        let dir = ScratchDir::new("meta-ended");
+        WavSinks.write_meta(&dir, "встреча", 600, 42, 1_764_000_000_123);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("встреча.meta.json")).expect("meta"),
+            r#"{"v":1,"duration_sec":600,"mic_muted_sec":42,"ended_ms":1764000000123}"#
         );
     }
 }

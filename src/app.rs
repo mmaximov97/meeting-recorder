@@ -50,8 +50,81 @@ use std::time::Instant;
 /// пропуске буфера.
 const SYS_WATCHDOG_TICKS: u32 = 25;
 
+/// Сколько тиков подряд микрофон может не присылать ни сэмпла, прежде чем
+/// его поток откроется заново. Тот же порог, что у system-дорожки: живой
+/// микрофон отдаёт пакет на каждый тик и в тишине — тишина в разговоре это
+/// нули, а не пустота.
+///
+/// 30.11.2026 поток микрофона, открытый в 10:58, не отдал ни сэмпла до 15:33,
+/// и голос владельца за 15:00–15:33 пропал из записи.
+const MIC_WATCHDOG_TICKS: u32 = 25;
+
+/// Потолок паузы между попытками, если микрофон так и не ожил (~1 минута):
+/// каждая неудачная попытка удваивает ожидание, чтобы мёртвый микрофон не
+/// писал в журнал каждые 5 секунд часами.
+const MIC_WATCHDOG_MAX_TICKS: u32 = 300;
+
+/// Дыра в дорожке короче этого — обычный разброс между пакетами, а не обрыв.
+const GAP_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 const RING_SECONDS: usize = 30;
 const RING_CAPACITY: usize = SAMPLE_RATE as usize * RING_SECONDS;
+
+/// Тишина на месте обрыва дорожки.
+///
+/// Дорожка пишется тем, что пришло из потока. Если поток замолкает (а не
+/// присылает нули), дорожка отстаёт от второй на всю длину обрыва, и при
+/// склейке расшифровки по времени всё после обрыва съезжает: 30.11.2026 голос
+/// владельца из 15:33 встал бы в 15:00. Поэтому обрыв заполняется нулями —
+/// обе дорожки остаются привязаны к часам записи.
+///
+/// Отличить обрыв от задержки самого цикла помогает длина пришедшего пакета:
+/// если цикл стоял 3 с, в каналах накопились те же 3 с звука, и вставлять
+/// нечего. Вставляется только то, чего не пришло.
+#[derive(Debug, Default)]
+struct GapFill {
+    /// Когда пришёл последний пакет. `None` — дорожка сейчас не пишется.
+    last: Option<Instant>,
+}
+
+impl GapFill {
+    fn start(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    fn stop(&mut self) {
+        self.last = None;
+    }
+
+    /// Сколько нулей поставить ПЕРЕД пакетом из `got` сэмплов, пришедшим в `now`.
+    fn before(&mut self, got: usize, now: Instant) -> usize {
+        if got == 0 {
+            return 0;
+        }
+        let zeros = self.missing(got, now);
+        self.last = Some(now);
+        zeros
+    }
+
+    /// Сколько нулей дописать в конец, если дорожка молчит до самого стопа.
+    fn tail(&self, now: Instant) -> usize {
+        self.missing(0, now)
+    }
+
+    fn missing(&self, got: usize, now: Instant) -> usize {
+        let Some(last) = self.last else { return 0 };
+        let gap = now.saturating_duration_since(last);
+        if gap < GAP_MIN {
+            return 0;
+        }
+        let не_пришло = gap.as_secs_f64() - got as f64 / SAMPLE_RATE as f64;
+        // Меньше полусекунды — неточность часов, а не обрыв.
+        if не_пришло < 0.5 {
+            return 0;
+        }
+        (не_пришло * SAMPLE_RATE as f64).round() as usize
+    }
+}
 
 /// Сколько суффиксов перебрать, прежде чем сдаться (см. `free_name_pair`).
 /// Тысяча записей в одну минуту — это уже не коллизия, а сломанные часы или
@@ -853,6 +926,14 @@ pub struct App {
     /// открытых потоках. Считается только пока `audio.is_open()` — см.
     /// `check_sys_watchdog`.
     sys_silent_ticks: u32,
+    /// То же для микрофона — см. `check_mic_watchdog`.
+    mic_silent_ticks: u32,
+    /// Сколько пустых тиков ждать до следующей попытки: растёт после каждой
+    /// неудачной, сбрасывается живыми данными.
+    mic_watchdog_wait: u32,
+    /// Обрывы дорожек в записи — см. [`GapFill`].
+    gap_mic: GapFill,
+    gap_sys: GapFill,
     /// `Some((месячная папка, основа имени))` — прямо сейчас на диск пишется
     /// ровно эта пара дорожек. Ставится в `open_sinks`, сразу после подбора
     /// свободного имени, и снимается в `close_sinks` — то есть на любом уходе
@@ -1074,6 +1155,10 @@ impl App {
             level_mic: 0.0,
             level_sys: 0.0,
             sys_silent_ticks: 0,
+            mic_silent_ticks: 0,
+            mic_watchdog_wait: MIC_WATCHDOG_TICKS,
+            gap_mic: GapFill::default(),
+            gap_sys: GapFill::default(),
             current_recording: None,
             mic_muted: false,
             mic_muted_samples: 0,
@@ -1234,8 +1319,16 @@ impl App {
                 self.started =
                     Local::now() - chrono::Duration::milliseconds(кольцо * 1000 / SAMPLE_RATE as i64);
                 self.open_sinks()?;
-                let mic = self.ring_mic.drain_to_vec();
-                let sys = self.ring_sys.drain_to_vec();
+                let mut mic = self.ring_mic.drain_to_vec();
+                let mut sys = self.ring_sys.drain_to_vec();
+                // Оба кольца кончаются «сейчас»; короткое (поток молчал)
+                // дополняется тишиной спереди, чтобы дорожки начались вместе.
+                let длина = mic.len().max(sys.len());
+                for кольцо in [&mut mic, &mut sys] {
+                    if кольцо.len() < длина {
+                        кольцо.splice(0..0, std::iter::repeat(0).take(длина - кольцо.len()));
+                    }
+                }
                 if let Some(w) = self.sink_mic.as_mut() {
                     w.write(&mic)?;
                 }
@@ -1272,6 +1365,10 @@ impl App {
 
     /// Открывает обе дорожки под одним, гарантированно свободным именем.
     fn open_sinks(&mut self) -> Res {
+        // Отсчёт обрывов — с начала файла (см. `GapFill`).
+        let now = Instant::now();
+        self.gap_mic.start(now);
+        self.gap_sys.start(now);
         // Каждая запись начинается с включённым микрофоном — см. поле `mic_muted`.
         self.mic_muted = false;
         self.mic_muted_samples = 0;
@@ -1341,6 +1438,15 @@ impl App {
         // Хвост, натёкший между последним pump_audio и стопом.
         let (mic, sys) = self.drain_channels();
         let mic = self.mic_to_write(mic);
+        // Дорожка, которая молчала до самого стопа, дописывается тишиной до
+        // конца записи — иначе она короче второй (см. `GapFill`).
+        let now = Instant::now();
+        let mut mic = with_gap(&mut self.gap_mic, mic, now);
+        let mut sys = with_gap(&mut self.gap_sys, sys, now);
+        mic.resize(mic.len() + self.gap_mic.tail(now), 0);
+        sys.resize(sys.len() + self.gap_sys.tail(now), 0);
+        self.gap_mic.stop();
+        self.gap_sys.stop();
         let mut first_err: Option<Box<dyn std::error::Error>> = None;
 
         if let Some(w) = self.sink_mic.as_mut() {
@@ -1396,6 +1502,7 @@ impl App {
     pub fn pump_audio(&mut self) -> Res {
         let (mic, sys) = self.drain_channels();
         self.check_sys_watchdog(&sys);
+        self.check_mic_watchdog(&mic);
         // Уровень считается всегда, когда что-то течёт: в записи он даровой
         // (данные и так проходят здесь), в проверке — единственный смысл.
         // Затухание, а не мгновенный ноль: иначе полоска мигала бы на паузах
@@ -1414,6 +1521,8 @@ impl App {
             }
             State::Recording(_) => {
                 let mic = self.mic_to_write(mic);
+                let now = Instant::now();
+                let (mic, sys) = (with_gap(&mut self.gap_mic, mic, now), with_gap(&mut self.gap_sys, sys, now));
                 if let Some(w) = self.sink_mic.as_mut() {
                     w.write(&mic)?;
                 }
@@ -1470,6 +1579,45 @@ impl App {
             Err(e) => log::error!("переподключить loopback не удалось: {e}"),
         }
     }
+
+    /// Микрофон, открытый, но не присылающий ни сэмпла, открывается заново —
+    /// как system-дорожка в [`Self::check_sys_watchdog`]. Звук за время обрыва
+    /// не теряет синхронность второй дорожки: обрыв заполняется тишиной
+    /// (`GapFill`).
+    ///
+    /// Ошибка переоткрытия не останавливает запись: system-дорожка идёт дальше,
+    /// а следующая попытка — через удвоенное ожидание.
+    fn check_mic_watchdog(&mut self, mic: &[i16]) {
+        if !self.audio.is_open() || !mic.is_empty() {
+            self.mic_silent_ticks = 0;
+            self.mic_watchdog_wait = MIC_WATCHDOG_TICKS;
+            return;
+        }
+        self.mic_silent_ticks += 1;
+        if self.mic_silent_ticks < self.mic_watchdog_wait {
+            return;
+        }
+        self.mic_silent_ticks = 0;
+        log::error!(
+            "микрофон молчит {} тиков подряд — открываю его заново",
+            self.mic_watchdog_wait
+        );
+        self.mic_watchdog_wait = (self.mic_watchdog_wait * 2).min(MIC_WATCHDOG_MAX_TICKS);
+        if let Err(e) = self.audio.reopen_mic() {
+            log::error!("заново открыть микрофон не удалось: {e}");
+        }
+    }
+}
+
+/// Пакет дорожки с тишиной на месте обрыва перед ним (см. [`GapFill`]).
+fn with_gap(gap: &mut GapFill, chunk: Vec<i16>, now: Instant) -> Vec<i16> {
+    let zeros = gap.before(chunk.len(), now);
+    if zeros == 0 {
+        return chunk;
+    }
+    let mut out = vec![0; zeros];
+    out.extend(chunk);
+    out
 }
 
 /// Первая mic-сессия, которая не наша собственная.
@@ -2233,7 +2381,10 @@ mod tests {
         for _ in 0..SYS_WATCHDOG_TICKS {
             app.pump_audio().unwrap();
         }
-        assert_eq!(захват(&ж), ["tap:fail", "mic:open", "tap:fail"]);
+        // Фейковый микрофон здесь тоже не присылает ни сэмпла, поэтому на том
+        // же тике его открывает заново и свой watchdog (`MIC_WATCHDOG_TICKS`):
+        // новый поток открывается раньше, чем закрывается старый.
+        assert_eq!(захват(&ж), ["tap:fail", "mic:open", "tap:fail", "mic:open", "mic:close"]);
     }
 
     /// Микрофон не открылся — уже поднятый тап обязан погаснуть: наполовину
@@ -2682,6 +2833,105 @@ mod tests {
             !записано(&ж).contains(&"audio:reopen_loopback".to_string()),
             "без разрешения на системный звук watchdog не имеет права звать reopen_loopback"
         );
+    }
+
+    // ---- watchdog микрофона и тишина на месте обрыва ------------------------
+
+    fn переоткрытий_mic(ж: &Журнал) -> usize {
+        записано(ж).iter().filter(|з| *з == "audio:reopen_mic").count()
+    }
+
+    /// 30.11.2026: микрофон открыт, но не присылает ни сэмпла — его надо
+    /// открыть заново, а не ждать часами.
+    #[test]
+    fn молчащий_микрофон_открывается_заново_на_пороге() {
+        let ж = журнал();
+        let тиков = MIC_WATCHDOG_TICKS as usize;
+        let mut app = стенд_watchdog(&ж, (Vec::new(), vec![1]), false, тиков);
+        app.on_event(Event::SessionAppeared, None).expect("детект");
+        for _ in 1..тиков {
+            app.pump_audio().unwrap();
+        }
+        assert_eq!(переоткрытий_mic(&ж), 0, "раньше порога не трогаем");
+        app.pump_audio().unwrap();
+        assert_eq!(переоткрытий_mic(&ж), 1);
+    }
+
+    /// Мёртвый микрофон не дёргается каждые 5 секунд часами: ожидание между
+    /// попытками удваивается.
+    #[test]
+    fn мёртвый_микрофон_пробуется_всё_реже() {
+        let ж = журнал();
+        let тиков = (MIC_WATCHDOG_TICKS * 3) as usize; // 25 + 50 = две попытки, третья ещё не пора
+        let mut app = стенд_watchdog(&ж, (Vec::new(), vec![1]), false, тиков);
+        app.on_event(Event::SessionAppeared, None).expect("детект");
+        for _ in 0..тиков {
+            app.pump_audio().unwrap();
+        }
+        assert_eq!(переоткрытий_mic(&ж), 2);
+    }
+
+    /// Живой микрофон (в тишине он присылает нули, а не пустоту) не трогается.
+    #[test]
+    fn живой_микрофон_не_переоткрывается() {
+        let ж = журнал();
+        let тиков = MIC_WATCHDOG_TICKS as usize * 2;
+        let mut app = стенд_watchdog(&ж, (vec![0], vec![1]), false, тиков);
+        app.on_event(Event::SessionAppeared, None).expect("детект");
+        for _ in 0..тиков {
+            app.pump_audio().unwrap();
+        }
+        assert_eq!(переоткрытий_mic(&ж), 0);
+    }
+
+    #[test]
+    fn обрыв_дорожки_заполняется_тишиной() {
+        let t0 = Instant::now();
+        let сек = |s: f64| t0 + std::time::Duration::from_secs_f64(s);
+        let пакет = SAMPLE_RATE as usize / 5; // 200 мс
+        let mut gap = GapFill::default();
+        gap.start(t0);
+        assert_eq!(gap.before(пакет, сек(0.2)), 0, "обычный пакет");
+        assert_eq!(gap.before(0, сек(3.0)), 0, "пустой тик ничего не вставляет сам");
+        // Поток молчал с 0.2 до 5.2 с, пришёл пакет на 200 мс: не пришло 4.8 с.
+        assert_eq!(gap.before(пакет, сек(5.2)), (SAMPLE_RATE as f64 * 4.8).round() as usize);
+        assert_eq!(gap.before(пакет, сек(5.4)), 0);
+    }
+
+    /// Стоял цикл, а не поток: в каналах накопился весь звук за паузу, и
+    /// вставлять нечего — иначе дорожка ушла бы вперёд второй.
+    #[test]
+    fn задержка_цикла_не_считается_обрывом() {
+        let t0 = Instant::now();
+        let mut gap = GapFill::default();
+        gap.start(t0);
+        let три_секунды = SAMPLE_RATE as usize * 3;
+        assert_eq!(gap.before(три_секунды, t0 + std::time::Duration::from_secs(3)), 0);
+    }
+
+    #[test]
+    fn молчание_до_самого_стопа_дописывается_в_конец() {
+        let t0 = Instant::now();
+        let mut gap = GapFill::default();
+        gap.start(t0);
+        assert_eq!(gap.tail(t0 + std::time::Duration::from_millis(300)), 0);
+        assert_eq!(gap.tail(t0 + std::time::Duration::from_secs(10)), SAMPLE_RATE as usize * 10);
+        gap.stop();
+        assert_eq!(gap.tail(t0 + std::time::Duration::from_secs(10)), 0, "не пишется — не дописываем");
+    }
+
+    /// Вопрос висел, пока микрофон молчал (кольцо микрофона пустое), — дорожки
+    /// всё равно начинаются вместе: короткое кольцо дополняется тишиной спереди.
+    #[test]
+    fn кольца_разной_длины_выравниваются_по_концу() {
+        let ж = журнал();
+        let mut app = стенд(&ж, Поломка::Нет, vec![(Vec::new(), vec![1; 1600])]);
+        app.on_event(Event::SessionAppeared, None).expect("детект");
+        app.pump_audio().unwrap();
+        app.on_event(Event::UserConfirmed, None).expect("подтверждение");
+        let записи = записано(&ж);
+        assert!(записи.contains(&"write:mic:1600:тишина".to_string()), "{записи:?}");
+        assert!(записи.contains(&"write:system:1600".to_string()), "{записи:?}");
     }
 
     // ---- Захват без системной дорожки (отказ в разрешении на macOS) --------

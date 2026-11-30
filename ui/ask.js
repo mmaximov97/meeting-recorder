@@ -57,6 +57,9 @@ const ИСТОЧНИКИ = {
   teams: { имя: "Teams", класс: "teams" },
   slack: { имя: "Slack", класс: "slack" },
   discord: { имя: "Discord", класс: "discord" },
+  // Звонок в Google Meet, который видит расширение MeetRec (`extension/meet`).
+  // Своего знака нет — камера, как на плашке календаря.
+  meet: { имя: "Google Meet", класс: null },
   // Звонок услышан, но программа не опознана (`canonical_source` вернула
   // `"unknown"`). Без этой записи текстом карточки становился бы буквальный
   // идентификатор `unknown` — здесь, как и в `ui/main.js`, показываем
@@ -476,7 +479,8 @@ listen("ask", (e) => {
   $("src").textContent = имя;
   const ava = $("ava");
   ava.className = карточка?.класс ? `ava ${карточка.класс}` : "ava";
-  ava.innerHTML = источник === "zoom" ? ZOOM_SVG : карточка ? имя[0] : МИКРОФОН_SVG;
+  ava.innerHTML =
+    источник === "zoom" ? ZOOM_SVG : источник === "meet" ? КАМЕРА_SVG : карточка ? имя[0] : МИКРОФОН_SVG;
   показать();
 });
 

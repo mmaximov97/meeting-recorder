@@ -72,6 +72,8 @@ pub fn canonical_source(raw: &str) -> &'static str {
         "microsoft teams" | "ms-teams" | "teams" => "teams",
         "slack" => "slack",
         "discord" => "discord",
+        // Сессия по сигналу расширения (`macos::MEET_SESSION`), не процесс.
+        "google meet" => "meet",
         _ => "unknown",
     }
 }
@@ -85,6 +87,7 @@ mod tests {
         assert_eq!(canonical_source("zoom.us"), "zoom");
         assert_eq!(canonical_source("Microsoft Teams"), "teams");
         assert_eq!(canonical_source("Slack"), "slack");
+        assert_eq!(canonical_source("Google Meet"), "meet");
         assert_eq!(canonical_source("Discord"), "discord");
     }
 

@@ -1,13 +1,16 @@
 //! Детект на macOS: два сигнала, и оба читаются без открытия устройств.
 //!
 //! 1. Известные процессы звонилок (`MeetingDetector::poll`, список ниже).
-//! 2. «Микрофон держит кто-то, кроме нас» (`MacDetector::mic_in_use_by_others`):
-//!    список аудио-процессов Core Audio и флаг `kAudioProcessPropertyIsRunningInput`
-//!    у каждого. Это метаданные HAL — ни устройство, ни поток здесь не
-//!    открываются, поэтому оранжевый индикатор микрофона от опроса не загорается.
+//! 2. Кто держит микрофон (`MacDetector::input_holders`): список аудио-процессов
+//!    Core Audio и флаг `kAudioProcessPropertyIsRunningInput` у каждого. Это
+//!    метаданные HAL — ни устройство, ни поток здесь не открываются, поэтому
+//!    оранжевый индикатор микрофона от опроса не загорается.
 //!
-//! Соединяются сигналы в `audio::Detect::gate` (src-tauri): встреча — это
-//! известная звонилка И чужой захват микрофона.
+//! Встреча — это звонилка, которая САМА держит микрофон, или браузер с
+//! микрофоном при звонке в Google Meet, который видит расширение (см.
+//! [`attribute`]). Решение с терпением принимает `audio::Detect::gate`
+//! (src-tauri). До 30.11.2026 хватало «звонилка открыта И микрофон держит кто
+//! угодно» — и звонок в Meet при открытом Slack становился «звонком в Slack».
 //!
 //! # Почему не уровень системного звука (было до 2026-09-11)
 //!
@@ -32,7 +35,7 @@ use objc2_core_audio::{
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
 };
 use std::ptr::{null, NonNull};
-use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
 /// Звонилки с собственным приложением: имя процесса — надёжный признак, ни с
 /// чем не путается. Сверка точным равенством, а не подстрокой: у Discord рядом
@@ -61,6 +64,90 @@ pub fn others_capturing_input(procs: &[(u32, bool)], me: u32) -> bool {
     procs.iter().any(|&(pid, running)| running && pid != me)
 }
 
+/// Процесс, который прямо сейчас держит микрофон, и программа, к которой он
+/// относится (см. [`app_of_path`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputHolder {
+    pub pid: u32,
+    pub app: String,
+}
+
+/// Программа по пути к исполняемому файлу — имя самого внешнего `.app`.
+///
+/// Звук у Chrome, Slack и Discord пишет не главный процесс, а хелпер, который
+/// лежит внутри основного бандла: `…/Slack.app/…/Slack Helper.app/…`. Внешний
+/// бандл и есть программа, которую видит человек и которую ищет
+/// [`is_known_meeting_process`]. `None` — путь не из бандла (демоны, консольные
+/// утилиты).
+pub fn app_of_path(path: &str) -> Option<String> {
+    path.split('/')
+        .find_map(|часть| часть.strip_suffix(".app"))
+        .filter(|имя| !имя.is_empty())
+        .map(str::to_string)
+}
+
+/// Браузеры, в которых работает расширение MeetRec для Google Meet
+/// (`extension/meet`). Имена — как у бандлов в `/Applications`.
+const BROWSERS: &[&str] = &[
+    "Google Chrome",
+    "Google Chrome Beta",
+    "Chromium",
+    "Microsoft Edge",
+    "Brave Browser",
+    "Arc",
+    "Vivaldi",
+    "Yandex",
+];
+
+pub fn is_browser(app: &str) -> bool {
+    BROWSERS.contains(&app)
+}
+
+/// Имя сессии звонка в Google Meet: отдельного процесса у него нет, его
+/// создаёт [`attribute`] по сигналу расширения.
+pub const MEET_SESSION: &str = "Google Meet";
+
+/// Какой из звонков держит микрофон.
+///
+/// `running` — открытые звонилки ([`MeetingDetector::poll`]), `holders` — кто
+/// держит микрофон, кроме нас, `meet_call` — расширение видит идущий звонок в
+/// Google Meet.
+///
+/// Возвращает те же сессии, но звонок с микрофоном первым (по нему называется
+/// запись), и признак «звонок держит микрофон» для гейта `audio::Detect`.
+///
+/// Раньше второй сигнал был «микрофон держит кто угодно»: звонок в Meet в
+/// Chrome при открытом Slack становился «звонком в Slack», а диктовка или
+/// любой другой захват продлевали его. 30.11.2026 вопрос «Записать Slack?»
+/// из-за этого провисел с 10:58 до 15:00. Теперь звонилка должна держать
+/// микрофон сама, а браузер — только при звонке, который видит расширение.
+///
+/// Звонок Meet остаётся в списке и с отпущенным микрофоном, пока расширение его
+/// видит: так mute в Meet проходит через то же терпение гейта, что и mute в
+/// Zoom (сессия есть, микрофон свободен).
+pub fn attribute(
+    running: Vec<super::MicSession>,
+    holders: &[InputHolder],
+    meet_call: bool,
+) -> (Vec<super::MicSession>, bool) {
+    let держит = |имя: &str| holders.iter().any(|h| h.app == имя);
+    let (mut с_микрофоном, остальные): (Vec<_>, Vec<_>) =
+        running.into_iter().partition(|s| держит(&s.process_name));
+    let браузер = holders.iter().find(|h| is_browser(&h.app));
+    let busy = !с_микрофоном.is_empty() || (meet_call && браузер.is_some());
+    // Порядок: звонилки с микрофоном, потом Meet, потом просто открытые. Если
+    // микрофон держит и Zoom, и браузер с Meet, запись назовётся по Zoom: он
+    // держит микрофон сам, а не через вкладку.
+    if meet_call {
+        с_микрофоном.push(super::MicSession {
+            pid: браузер.map_or(0, |h| h.pid),
+            process_name: MEET_SESSION.to_string(),
+        });
+    }
+    с_микрофоном.extend(остальные);
+    (с_микрофоном, busy)
+}
+
 /// Без полей: `sysinfo::System::refresh_processes` требует `&mut self`, а
 /// `MeetingDetector::poll` даёт только `&self` — хранить `System` между
 /// опросами и мутировать его через `RefCell` ради этого не стоит: пришлось
@@ -84,6 +171,41 @@ impl MacDetector {
     /// Процесс, пропавший между чтением списка и чтением его свойств, — не
     /// ошибка, а обычная гонка: такой объект пропускается. Ошибкой считается
     /// только отказ в самом списке.
+    /// Кто держит микрофон, кроме `me`, и какой программе он принадлежит.
+    ///
+    /// Те же метаданные HAL, что у [`Self::mic_in_use_by_others`], плюс путь к
+    /// исполняемому файлу каждого такого процесса. Путь, который не прочитать
+    /// (чужой пользователь, процесс уже вышел), даёт имя процесса вместо
+    /// программы — звонилкой оно всё равно не окажется.
+    pub fn input_holders(&self, me: u32) -> Result<Vec<InputHolder>, super::DetectError> {
+        let pids: Vec<u32> = process_objects()?
+            .into_iter()
+            .filter_map(|p| {
+                let running = read_u32(p, kAudioProcessPropertyIsRunningInput)? != 0;
+                let pid = read_u32(p, kAudioProcessPropertyPID)?;
+                (running && pid != me).then_some(pid)
+            })
+            .collect();
+        if pids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sys = System::new_with_specifics(
+            RefreshKind::new().with_processes(ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet)),
+        );
+        Ok(pids
+            .into_iter()
+            .map(|pid| {
+                let p = sys.process(Pid::from_u32(pid));
+                let app = p
+                    .and_then(|p| p.exe())
+                    .and_then(|exe| app_of_path(&exe.to_string_lossy()))
+                    .or_else(|| p.map(|p| p.name().to_string_lossy().to_string()))
+                    .unwrap_or_else(|| format!("pid {pid}"));
+                InputHolder { pid, app }
+            })
+            .collect())
+    }
+
     pub fn mic_in_use_by_others(&self, me: u32) -> Result<bool, super::DetectError> {
         let procs: Vec<(u32, bool)> = process_objects()?
             .into_iter()
@@ -182,6 +304,106 @@ impl super::MeetingDetector for MacDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detector::MicSession;
+
+    fn открыта(pid: u32, имя: &str) -> MicSession {
+        MicSession { pid, process_name: имя.to_string() }
+    }
+
+    fn держит(pid: u32, app: &str) -> InputHolder {
+        InputHolder { pid, app: app.to_string() }
+    }
+
+    fn имена(сессии: &[MicSession]) -> Vec<&str> {
+        сессии.iter().map(|s| s.process_name.as_str()).collect()
+    }
+
+    #[test]
+    fn программа_по_пути_хелпера_это_внешний_бандл() {
+        assert_eq!(
+            app_of_path("/Applications/Slack.app/Contents/Frameworks/Slack Helper.app/Contents/MacOS/Slack Helper"),
+            Some("Slack".into())
+        );
+        assert_eq!(
+            app_of_path(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/131.0/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+            ),
+            Some("Google Chrome".into())
+        );
+        assert_eq!(app_of_path("/Applications/zoom.us.app/Contents/MacOS/zoom.us"), Some("zoom.us".into()));
+        assert_eq!(app_of_path("/usr/libexec/corespeechd"), None);
+        assert_eq!(app_of_path(""), None);
+    }
+
+    /// Ровно 30.11.2026: Slack открыт, Meet идёт в Chrome. Раньше это был
+    /// «звонок в Slack».
+    #[test]
+    fn meet_в_chrome_при_открытом_slack_это_meet() {
+        let (сессии, busy) = attribute(
+            vec![открыта(10, "Slack")],
+            &[держит(20, "Google Chrome")],
+            true,
+        );
+        assert!(busy);
+        assert_eq!(имена(&сессии), ["Google Meet", "Slack"]);
+        assert_eq!(сессии[0].pid, 20, "сессия Meet — процесс браузера с микрофоном");
+    }
+
+    /// Расширение звонка не видит (не установлено или вкладка не Meet): браузер
+    /// с микрофоном — не повод. Так было задумано и раньше (голосовой поиск,
+    /// диктовка в браузере).
+    #[test]
+    fn браузер_с_микрофоном_без_звонка_meet_не_звонок() {
+        let (_, busy) = attribute(vec![открыта(10, "Slack")], &[держит(20, "Google Chrome")], false);
+        assert!(!busy);
+    }
+
+    /// Вторая половина 30.11.2026: диктовка и другие программы с микрофоном не
+    /// продлевают и не начинают звонок открытой звонилки.
+    #[test]
+    fn чужая_программа_с_микрофоном_не_делает_звонок_в_slack() {
+        let (сессии, busy) = attribute(vec![открыта(10, "Slack")], &[держит(30, "OpenWhispr")], false);
+        assert!(!busy);
+        assert_eq!(имена(&сессии), ["Slack"], "сессия остаётся — терпение гейта решает само");
+    }
+
+    #[test]
+    fn звонилка_сама_держит_микрофон() {
+        let (сессии, busy) = attribute(
+            vec![открыта(10, "Slack"), открыта(11, "zoom.us")],
+            &[держит(12, "zoom.us")],
+            false,
+        );
+        assert!(busy);
+        assert_eq!(имена(&сессии), ["zoom.us", "Slack"], "по звонилке с микрофоном называется запись");
+    }
+
+    /// Mute в Meet может отпустить микрофон: звонок не пропадает, пока его видит
+    /// расширение, — дальше решает терпение гейта, как при mute в Zoom.
+    #[test]
+    fn meet_без_микрофона_остаётся_сессией_но_не_держит() {
+        let (сессии, busy) = attribute(Vec::new(), &[], true);
+        assert!(!busy);
+        assert_eq!(имена(&сессии), ["Google Meet"]);
+    }
+
+    #[test]
+    fn zoom_с_микрофоном_важнее_meet() {
+        let (сессии, busy) = attribute(
+            vec![открыта(11, "zoom.us")],
+            &[держит(12, "zoom.us"), держит(20, "Google Chrome")],
+            true,
+        );
+        assert!(busy);
+        assert_eq!(имена(&сессии), ["zoom.us", "Google Meet"]);
+    }
+
+    #[test]
+    #[ignore = "живой Core Audio: cargo test -- --ignored держатели"]
+    fn держатели_микрофона_читаются() {
+        let держатели = MacDetector::new().input_holders(std::process::id()).expect("список процессов");
+        eprintln!("держат микрофон: {держатели:?}");
+    }
 
     #[test]
     fn zoom_известная_звонилка() {

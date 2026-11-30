@@ -871,6 +871,14 @@ const MAC_FREE_POLLS_BEFORE_DROP: u32 = 30;
 #[cfg(target_os = "macos")]
 const MAC_BUSY_POLLS_BEFORE_ARM: u32 = 4;
 
+/// Сколько вопрос «Записать?» ждёт ответа, прежде чем сняться сам — как отказ.
+///
+/// Обычно вопрос уходит раньше, с концом звонка. Этот предел — на случай,
+/// когда детектор ошибся и звонок «не кончается»: 30.11.2026 вопрос провисел
+/// четыре часа. Кто не ответил за четверть часа, записывать не хотел; передумал
+/// — есть кнопка «Начать запись».
+const ARMED_MAX_WAIT: Duration = Duration::from_secs(15 * 60);
+
 /// Слежка за записью «Зайти и записать».
 ///
 /// Такая запись стартует из простоя (`ManualStart` → `Recording(Manual)`):
@@ -1049,16 +1057,43 @@ impl Detect {
     }
 }
 
-/// Второй сигнал детекта: держит ли микрофон кто-то, кроме нас.
+/// Второй сигнал детекта: держит ли микрофон сам звонок — звонилка или
+/// браузер со звонком Meet, который видит расширение (см.
+/// `detector::macos::attribute`). Возвращает сессии (звонок с микрофоном
+/// первым — по нему называется запись), сам сигнал и сводку для журнала.
+///
+/// К Core Audio обращается, только когда есть кому звонить: открыта звонилка
+/// или расширение видит звонок Meet. В простое — ни одного вызова.
 #[cfg(target_os = "macos")]
-fn mic_busy(det: &MacDetector, me: u32) -> Result<bool, DetectError> {
-    det.mic_in_use_by_others(me)
+fn meeting_on_mic(
+    det: &MacDetector,
+    me: u32,
+    running: Vec<MicSession>,
+) -> Result<(Vec<MicSession>, bool, String), DetectError> {
+    let meet_call = crate::meet_names::events_dir()
+        .is_some_and(|d| crate::meet_names::call_in_progress(&d, chrono::Local::now().timestamp_millis()));
+    if running.is_empty() && !meet_call {
+        return Ok((running, false, String::new()));
+    }
+    let holders = det.input_holders(me)?;
+    let сводка = format!(
+        "открыты {:?}, микрофон держат {:?}, звонок Meet: {}",
+        running.iter().map(|s| s.process_name.as_str()).collect::<Vec<_>>(),
+        holders.iter().map(|h| h.app.as_str()).collect::<Vec<_>>(),
+        if meet_call { "идёт" } else { "нет" },
+    );
+    let (sessions, busy) = meeting_recorder::detector::macos::attribute(running, &holders, meet_call);
+    Ok((sessions, busy, сводка))
 }
 
 /// На Windows второго сигнала нет — гейт его не читает (см. `Detect::gate`).
 #[cfg(not(target_os = "macos"))]
-fn mic_busy(_det: &WindowsDetector, _me: u32) -> Result<bool, DetectError> {
-    Ok(true)
+fn meeting_on_mic(
+    _det: &WindowsDetector,
+    _me: u32,
+    running: Vec<MicSession>,
+) -> Result<(Vec<MicSession>, bool, String), DetectError> {
+    Ok((running, true, String::new()))
 }
 
 /// Проверить, что тап создаётся, — или сообщить, почему не вышло.
@@ -1163,6 +1198,9 @@ pub fn run(
     // считает здесь, а не в webview: окно можно закрыть, и выключать проверку
     // стало бы некому.
     let mut monitor_since: Option<Instant> = None;
+    // С какого момента висит вопрос «Записать?» — см. `ARMED_MAX_WAIT`.
+    let mut armed_since: Option<Instant> = None;
+    let mut прошлая_сводка = String::new();
 
     loop {
         // Снимок ДО обработки этого тика — единственный способ увидеть
@@ -1176,16 +1214,19 @@ pub fn run(
             // неё гейт всё равно вернёт пустой список, и ответ ничего бы не
             // изменил. В простое без Zoom/Teams/Slack/Discord к Core Audio
             // этот цикл не обращается вовсе.
-            let polled = det.poll().and_then(|sessions| {
-                let busy = if sessions.is_empty() {
-                    false
-                } else {
-                    mic_busy(&det, me)?
-                };
-                Ok((sessions, busy))
-            });
+            let polled = det.poll().and_then(|running| meeting_on_mic(&det, me, running));
             match polled {
-                Ok((sessions, busy)) => {
+                Ok((sessions, busy, сводка)) => {
+                    // Только смены: опрос раз в 2 с, а в журнале нужен ответ
+                    // на «почему он решил, что идёт звонок» — 30.11.2026 его
+                    // там не было, и причину пришлось восстанавливать по
+                    // журналу macOS.
+                    if сводка != прошлая_сводка {
+                        if !сводка.is_empty() {
+                            log::info!("детектор: {сводка}");
+                        }
+                        прошлая_сводка = сводка;
+                    }
                     // `Detect::step` фильтрует НАШ pid (через `poll_to_event`):
                     // без этого приложение детектит само себя (мы держим мик в
                     // Armed и в записи), SessionGone не приходит никогда,
@@ -1269,6 +1310,16 @@ pub fn run(
                 monitor_since = None;
             }
             _ => {}
+        }
+
+        // Вопрос без ответа не висит вечно: он держит микрофон и захват
+        // системного звука, а поздний ответ раньше превращал его в запись с
+        // началом в момент вопроса (см. `FlushRingToFile` в ядре).
+        armed_since = if app.state_is_armed() { armed_since.or_else(|| Some(Instant::now())) } else { None };
+        if armed_since.is_some_and(|t| t.elapsed() >= ARMED_MAX_WAIT) {
+            log::info!("вопрос «Записать?» без ответа {} мин — снимаю", ARMED_MAX_WAIT.as_secs() / 60);
+            feed(&mut app, &handle, Event::UserDeclined, active.as_ref());
+            armed_since = None;
         }
 
         if let Err(e) = app.pump_audio() {

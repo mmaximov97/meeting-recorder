@@ -237,6 +237,41 @@ fn file_for(dir: &Path, t: i64) -> PathBuf {
     dir.join(format!("{}.jsonl", date.format("%Y-%m-%d")))
 }
 
+/// Сколько последнее состояние считается свежим для [`call_in_progress`]: три
+/// пульса расширения (раз в 5 с, см. `meet.js`), чтобы один-два потерянных
+/// не обрывали звонок.
+const CALL_FRESH_MS: i64 = 15_000;
+
+/// Идёт ли сейчас звонок в Google Meet, который видит расширение.
+///
+/// Пока вкладка в звонке, расширение пишет состояние хотя бы раз в 5 с; после
+/// выхода — одно пустое и тишина. Поэтому «звонок идёт» = последнее событие
+/// свежее [`CALL_FRESH_MS`]. Читается только хвост файла: детектор спрашивает
+/// это раз в 2 с.
+pub fn call_in_progress(dir: &Path, now_ms: i64) -> bool {
+    let mut files = vec![file_for(dir, now_ms)];
+    let before = file_for(dir, now_ms - CALL_FRESH_MS);
+    if before != files[0] {
+        files.push(before); // полночь: последнее событие могло остаться во вчерашнем
+    }
+    files.iter().any(|path| last_state_t(path).is_some_and(|t| (now_ms - t).abs() <= CALL_FRESH_MS))
+}
+
+/// Время последнего состояния в файле событий — по последним 4 КБ.
+fn last_state_t(path: &Path) -> Option<i64> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail).ok()?;
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<State>(line).ok())
+        .map(|s| s.t)
+}
+
 fn append(dir: &Path, state: &State) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut line = serde_json::to_string(state)?;
@@ -667,6 +702,21 @@ mod tests {
         let states = load_states(&dir, t0, t0 + 5_000);
         assert_eq!(states.len(), 2, "минуту назад — до записи; битая строка пропущена");
         assert_eq!(states[0].speaking[0].name, "Иван");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn звонок_идёт_пока_расширение_шлёт_состояния() {
+        let dir = std::env::temp_dir().join(format!("mr-meet-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t0 = Local::now().timestamp_millis();
+        assert!(!call_in_progress(&dir, t0), "событий нет — звонка нет");
+
+        append(&dir, &сост(t0 - 60_000, &["Иван"])).unwrap();
+        append(&dir, &сост(t0 - 5_000, &[])).unwrap();
+        assert!(call_in_progress(&dir, t0), "пульс 5 с назад — звонок идёт, хоть никто и не говорит");
+        assert!(call_in_progress(&dir, t0 + 9_000), "один-два потерянных пульса не обрывают звонок");
+        assert!(!call_in_progress(&dir, t0 + 11_000), "после выхода расширение молчит — звонок кончился");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

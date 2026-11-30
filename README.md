@@ -26,7 +26,7 @@ MeetRec notices when a call starts, offers to record it, and writes two separate
 
 ## What it does
 
-- **Notices calls.** Zoom, Teams, Slack and Discord are recognised by their process. A small panel appears over the call window and asks whether to record.
+- **Notices calls.** Zoom, Teams, Slack and Discord are recognised when they hold the microphone themselves; Google Meet — with the Chrome extension ([`extension/meet`](extension/meet/README.md)). A small panel appears over the call window and asks whether to record; an unanswered question goes away when the call ends or after 15 minutes.
 - **Remembers calendar meetings.** Connect Google Calendar, and a minute before a meeting with a Zoom, Google Meet or Teams link a panel offers “Join and record”: one click opens the meeting and starts recording. Missed it? The same command is in the menu bar icon.
 - **Keeps the first seconds.** Audio runs through a ring buffer, so recording starts a few seconds before you answer the question. Opening lines are not lost.
 - **Two separate tracks.** Your microphone and the system audio go into separate WAV files. You and the other side never overlap.

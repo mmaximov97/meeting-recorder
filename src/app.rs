@@ -1226,6 +1226,13 @@ impl App {
                 self.open_sinks()?;
             }
             Action::FlushRingToFile => {
+                // Начало записи — первый звук в файле, то есть начало кольца, а
+                // не момент вопроса: ответить могут и через час, и через четыре
+                // (`started` выставлен ещё на взводе). От `started` считаются имя
+                // файла и длительность в `.meta.json`.
+                let кольцо = self.ring_mic.len().max(self.ring_sys.len()) as i64;
+                self.started =
+                    Local::now() - chrono::Duration::milliseconds(кольцо * 1000 / SAMPLE_RATE as i64);
                 self.open_sinks()?;
                 let mic = self.ring_mic.drain_to_vec();
                 let sys = self.ring_sys.drain_to_vec();
@@ -2506,6 +2513,31 @@ mod tests {
         assert!(
             записано(&ж).iter().all(|з| !з.starts_with("create:")),
             "до подтверждения на диск не создаётся ничего"
+        );
+    }
+
+    /// Вопрос «Записать?» провисел без ответа, и запись начали позже — кнопкой,
+    /// хоткеем или «Зайти и записать» из календаря. Начало записи — это начало
+    /// звука в файле (кольцо, то есть секунды до ответа), а не момент вопроса:
+    /// от `started` считаются и имя файла, и длительность в `.meta.json`.
+    /// 30.11.2026 вопрос из 10:58 подтвердили в 15:00, и запись встречи
+    /// 15:00–15:55 назвалась «10:58 · 4 ч 56 мин».
+    #[test]
+    fn запись_после_долгого_вопроса_начинается_с_кольца_а_не_с_вопроса() {
+        let ж = журнал();
+        let секунда: Vec<i16> = vec![1; SAMPLE_RATE as usize];
+        let mut app = стенд(&ж, Поломка::Нет, vec![(секунда.clone(), секунда)]);
+        app.on_event(Event::SessionAppeared, None).expect("детект");
+        app.pump_audio().expect("кольцо набирается");
+        // Вопрос задали четыре часа назад.
+        app.started = Local::now() - chrono::Duration::hours(4);
+
+        app.on_event(Event::ManualStart, None).expect("старт из Armed");
+
+        let до_начала = Local::now() - app.started;
+        assert!(
+            до_начала >= chrono::Duration::milliseconds(900) && до_начала <= chrono::Duration::seconds(5),
+            "начало — секунда кольца до старта, а не момент вопроса: {до_начала}"
         );
     }
 

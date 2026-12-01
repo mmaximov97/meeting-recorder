@@ -9,6 +9,7 @@ mod audio;
 mod calendar;
 mod config;
 mod delete;
+mod echo;
 mod i18n;
 mod imbalance;
 mod local;
@@ -2106,8 +2107,14 @@ async fn run_transcription(folder: Option<String>, base: String, app: AppHandle)
     }
 
     emit_transcribe_progress(app, folder, base, "merging");
-    let mic = mic.unwrap_or_default();
+    let mut mic = mic.unwrap_or_default();
     let mut sys = sys.unwrap_or_default();
+    // Без наушников микрофон слышит собеседников из динамиков, и их слова
+    // выходили репликами владельца (см. `echo.rs`).
+    let повторы = echo::drop_echo(&mut mic, &sys);
+    if повторы > 0 {
+        log::info!("{base}: из дорожки микрофона убрано {повторы} повторов речи собеседников");
+    }
     // Имена собеседников из Google Meet, если расширение что-то видело в
     // секунды этой записи (см. `meet_names.rs`). Нет — «Собеседники (N)».
     if let Some(named) = meet_names::name_others(&dir.join(format!("{base}.meta.json")), &sys_path, &mut sys) {

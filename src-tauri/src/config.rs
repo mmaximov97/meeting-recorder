@@ -84,6 +84,10 @@ pub struct Config {
     /// Разбор значения в действующий режим живёт в `transcribe::effective_mode`,
     /// а не здесь — этот файл ничего не знает про протоколы серверов.
     pub transcribe_server: Option<String>,
+    /// Расшифровывать звонки Google Meet кусками по ходу записи (`live.rs`).
+    /// Отсутствие поля и `None` — нет: звук уходит на сервер до того, как
+    /// человек попросил расшифровку, и включать это должен он сам.
+    pub live_meet: Option<bool>,
 }
 
 impl Config {
@@ -186,6 +190,7 @@ mod tests {
             screen_hide_self: None,
             update_skipped_version: None,
             transcribe_server: None,
+            live_meet: None,
         };
         assert_eq!(c.choice(), DeviceChoice::Id("{0.0.1.00000000}.{guid}".into()));
     }
@@ -215,6 +220,7 @@ mod tests {
             screen_hide_self: None,
             update_skipped_version: None,
             transcribe_server: None,
+            live_meet: None,
         };
         assert_eq!(c.choice(), DeviceChoice::Default);
     }
@@ -255,6 +261,7 @@ mod tests {
             screen_hide_self: None,
             update_skipped_version: None,
             transcribe_server: None,
+            live_meet: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(Config::from_str(&json), c);
@@ -290,6 +297,7 @@ mod tests {
             screen_hide_self: None,
             update_skipped_version: None,
             transcribe_server: None,
+            live_meet: None,
         };
         cfg.mic_device_id = Some("{new-id}".to_string());
         cfg.mic_device_name = Some("Новый микрофон".to_string());

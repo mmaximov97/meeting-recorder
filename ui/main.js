@@ -2637,6 +2637,7 @@ async function обновить_устройства() {
     if (!смена_отложена) сохранённый_микрофон = конфиг.mic_device_name ?? null;
     $("stt-url").value = конфиг.stt_gateway_url ?? "";
     $("stt-key").value = конфиг.stt_api_key ?? "";
+    $("live-on").setAttribute("aria-checked", String(конфиг.live_meet === true));
     $("lang").value = конфиг.language ?? "system";
     $("theme").value = конфиг.theme ?? "system";
     $("retention").value =
@@ -2712,6 +2713,7 @@ if (!ЛОКАЛЬНЫЙ_РЕЖИМ_ДОСТУПЕН) {
 function применить_режим_расшифровки(режим) {
   const локально = режим === "local";
   $("stt-url-row").hidden = локально;
+  $("live-row").hidden = локально;
   // Строка ключа занята ещё и типом сервера (см. применить_тип_сервера) —
   // whisper-серверу ключ тоже не нужен, даже вне локального режима.
   $("stt-key-row").hidden = локально || $("transcribe-server").value === "whisper_cpp";
@@ -2963,6 +2965,21 @@ async function сохранить_настройки_транскрипции() 
     показать_ошибку(i18n.t("error.saveSettings"), e);
   }
 }
+
+// Звонки Meet кусками по ходу записи (`live.rs`). Переключатель меняется
+// сразу, при отказе сохранения возвращается назад.
+$("live-on").addEventListener("click", async () => {
+  const кнопка = $("live-on");
+  const вкл = кнопка.getAttribute("aria-checked") !== "true";
+  кнопка.setAttribute("aria-checked", String(вкл));
+  try {
+    await invoke("set_live_meet", { on: вкл });
+    показать_ошибку("");
+  } catch (e) {
+    кнопка.setAttribute("aria-checked", String(!вкл));
+    показать_ошибку(i18n.t("error.saveSettings"), e);
+  }
+});
 
 $("stt-url").addEventListener("blur", сохранить_настройки_транскрипции);
 $("stt-key").addEventListener("blur", сохранить_настройки_транскрипции);

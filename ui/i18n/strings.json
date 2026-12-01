@@ -229,6 +229,14 @@
     "saved": {
       "ru": "Сохранено",
       "en": "Saved"
+    },
+    "liveMeet": {
+      "ru": "Расшифровывать звонки Google Meet по ходу записи",
+      "en": "Transcribe Google Meet calls while recording"
+    },
+    "liveMeetHint": {
+      "ru": "Расшифровка готова через несколько минут после конца звонка. Звук уходит на сервер каждые 10 минут, пока звонок идёт. Только с расширением для Meet.",
+      "en": "The transcript is ready a few minutes after the call ends. Every 10 minutes the audio goes to the server during the call. Only with the Meet extension."
     }
   },
   "transcribe": {

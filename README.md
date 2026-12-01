@@ -83,6 +83,8 @@ Recording is entirely local. Transcription is not, and this is worth being preci
 
 MeetRec does not ship with a transcription server. You put the address and the access key of your own gateway into settings, and the audio files are uploaded there, one track at a time, over HTTPS. If you leave those fields empty, nothing is ever sent anywhere and the app is a plain local recorder.
 
+One setting changes *when* audio is sent: **Transcribe Google Meet calls while recording**, off by default. With it on, and with the Meet extension running, MeetRec sends the call to the gateway in 10-minute pieces while the call is still going, cut at pauses, and the transcript is ready a few minutes after the call ends instead of after a wait about half the call's length. Other calls are still sent whole after they end: without names from Meet the speaker numbers would not match between pieces.
+
 If you don't have a gateway, [selfhost-ai-lab](https://github.com/mmaximov97/selfhost-ai-lab) is one you can run on your own hardware. It speaks the API MeetRec expects — `POST /v1/audio/transcriptions/async` to submit a track, `GET /v1/jobs/:id` to poll it — and setting it up is documented there. Any server exposing the same two endpoints will do.
 
 ### Your own whisper server on this machine

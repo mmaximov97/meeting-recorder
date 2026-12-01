@@ -601,6 +601,12 @@
         font-size: var(--fs-13);
         font-weight: 600;
       }
+      .set-tg {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--s3);
+      }
       .scr-tg.scr-hide {
         font-weight: 400;
         border-top: 1px solid var(--line);
@@ -3233,6 +3239,15 @@
               <label for="stt-key" data-i18n="settings.apiKeyShort">Key</label>
               <input type="password" id="stt-key" data-i18n-attr="placeholder:settings.apiKey" placeholder="Access key" />
               <div class="saved" id="saved" hidden role="status">✓ <span data-i18n="settings.saved">Saved</span></div>
+            </div>
+            <!-- Звонки Meet кусками по ходу записи (`live.rs`). Не в локальном
+                 режиме: там слать некуда. -->
+            <div class="set" id="live-row">
+              <div class="set-tg">
+                <span id="live-lbl" data-i18n="settings.liveMeet">Transcribe Google Meet calls while recording</span>
+                <button class="switch" id="live-on" type="button" role="switch" aria-checked="false" aria-labelledby="live-lbl"></button>
+              </div>
+              <div class="t2" data-i18n="settings.liveMeetHint">The transcript is ready a few minutes after the call ends. Every 10 minutes the audio goes to the server during the call. Only with the Meet extension.</div>
             </div>
             <!-- Модель локальной расшифровки — только в режиме «на этом
                  компьютере». Пять состояний собирает `отрисовать_модель`. -->

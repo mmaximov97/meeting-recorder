@@ -12,6 +12,7 @@ mod delete;
 mod echo;
 mod i18n;
 mod imbalance;
+mod live;
 mod local;
 mod meet_names;
 mod rename;
@@ -1827,6 +1828,14 @@ fn set_transcribe_server(kind: Option<String>, app: AppHandle) -> Result<(), Str
     cfg.save(&app)
 }
 
+/// Включить или выключить расшифровку звонков Meet по ходу записи.
+#[tauri::command]
+fn set_live_meet(on: bool, app: AppHandle) -> Result<(), String> {
+    let mut cfg = Config::load(&app);
+    cfg.live_meet = Some(on);
+    cfg.save(&app)
+}
+
 /// Состояние модели локальной расшифровки — по факту на диске и на диске
 /// свободного места, не по памяти между вызовами: окно настроек могли
 /// закрыть и открыть заново, скачивание могли прервать снаружи.
@@ -1963,9 +1972,17 @@ fn transcribe_recording(
     app: AppHandle,
     queue: tauri::State<'_, TranscribeQueue>,
 ) -> Result<(), String> {
+    let _ = queue;
+    поставить_на_расшифровку(&app, folder, base)
+}
+
+/// Поставить запись в очередь расшифровки. Общая для кнопки и для
+/// `live::finish`, который досчитывает звонок Meet сам, без кнопки.
+fn поставить_на_расшифровку(app: &AppHandle, folder: Option<String>, base: String) -> Result<(), String> {
+    let queue = app.state::<TranscribeQueue>();
     let position = queue.enqueue(QueueItem { folder: folder.clone(), base: base.clone() })?;
     if position > 1 {
-        emit_transcribe_progress(&app, &folder, &base, &format!("queued:{position}"));
+        emit_transcribe_progress(app, &folder, &base, &format!("queued:{position}"));
     }
     Ok(())
 }
@@ -2078,15 +2095,28 @@ async fn run_transcription(folder: Option<String>, base: String, app: AppHandle)
     // свой бюджет ожидания, стоя в чужой очереди, — ровно поэтому часовые
     // встречи не доезжали. См. docs/2026-08-27-...-design.md, раздел 2.
     let queue = app.state::<TranscribeQueue>();
+    // Звонок Meet, часть которого расшифрована по ходу записи (`live.rs`):
+    // досчитать остаётся хвост. Забираются один раз, «Расшифровать заново»
+    // идёт целиком.
+    let parts = app.state::<live::LiveParts>().take(folder, base).filter(|p| p.chunks > 0 && !p.broken);
+    let (mic_done, sys_done, cut, n) = match parts {
+        Some(p) => {
+            log::info!("{base}: {} кусков готово по ходу записи, досчитываю хвост", p.chunks);
+            (Some(p.mic), Some(p.sys), p.cut, p.chunks + 1)
+        }
+        None => (None, None, 0, 0),
+    };
 
     emit_transcribe_track(app, folder, base, "mic");
-    let mic_res =
-        дорожка_целиком(mode, &client, &url, &key, &mic_path, transcribe::Label::Owner, &*queue, app, folder, base)
-            .await;
+    let mic_res = дорожка_с_кусками(
+        mode, &client, &url, &key, &mic_path, transcribe::Label::Owner, mic_done, cut, n, &*queue, app, folder, base,
+    )
+    .await;
     emit_transcribe_track(app, folder, base, "system");
-    let sys_res =
-        дорожка_целиком(mode, &client, &url, &key, &sys_path, transcribe::Label::Others, &*queue, app, folder, base)
-            .await;
+    let sys_res = дорожка_с_кусками(
+        mode, &client, &url, &key, &sys_path, transcribe::Label::Others, sys_done, cut, n, &*queue, app, folder, base,
+    )
+    .await;
 
     let (mic, mic_err) = match mic_res {
         Ok(r) => (Some(r), None),
@@ -2244,6 +2274,52 @@ async fn дорожка_целиком(
     .await
 }
 
+/// Дорожка, часть которой уже расшифрована кусками по ходу записи: шлюзу
+/// уходит только хвост от `cut`, его реплики встают на своё время. Без
+/// готовых кусков (`done` пуст) — дорожка целиком, как всегда.
+///
+/// Хвост не удался — дорожка целиком: куски без хвоста дали бы расшифровку
+/// без конца встречи, а «не транскрибирована» на всю дорожку из-за последних
+/// минут было бы хуже, чем лишние минуты ожидания.
+#[allow(clippy::too_many_arguments)]
+async fn дорожка_с_кусками(
+    mode: transcribe::Mode,
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    path: &Path,
+    label: transcribe::Label,
+    done: Option<transcribe::TrackResult>,
+    cut: u64,
+    n: usize,
+    queue: &TranscribeQueue,
+    app: &AppHandle,
+    folder: &Option<String>,
+    base: &str,
+) -> Result<transcribe::TrackResult, transcribe::TranscribeError> {
+    if let Some(mut done) = done {
+        let track = path.file_name().and_then(|f| f.to_str()).unwrap_or("track.wav");
+        match live::cut_to_file(path, cut, u64::MAX, &format!("tail.{track}")) {
+            Ok(None) => return Ok(done),
+            Ok(Some(tail_path)) => {
+                let tail = дорожка_целиком(mode, client, url, key, &tail_path, label, queue, app, folder, base).await;
+                let _ = std::fs::remove_file(&tail_path);
+                match tail {
+                    Ok(t) if live::usable(&t) => {
+                        let offset = cut as f64 / meeting_recorder::storage::SAMPLE_RATE as f64;
+                        live::append(&mut done, live::shift(t, offset, n));
+                        return Ok(done);
+                    }
+                    Ok(_) => log::warn!("{base}: хвост {track} без времени, расшифровываю дорожку целиком"),
+                    Err(e) => log::warn!("{base}: хвост {track} не расшифровался ({e}), расшифровываю целиком"),
+                }
+            }
+            Err(e) => log::warn!("{base}: хвост {track} не вырезался ({e}), расшифровываю целиком"),
+        }
+    }
+    дорожка_целиком(mode, client, url, key, path, label, queue, app, folder, base).await
+}
+
 fn main() {
     // Chrome запустил нас хостом расширения для Google Meet (`meet_names.rs`):
     // принять события и выйти. Раньше всего остального — без окна, трея,
@@ -2288,6 +2364,7 @@ fn main() {
         .manage(Cache::default())
         .manage(update::UpdateState::default())
         .manage(transcribe_queue)
+        .manage(live::LiveParts::default())
         .invoke_handler(tauri::generate_handler![
             send_event,
             get_state,
@@ -2311,6 +2388,7 @@ fn main() {
             list_screen_sources,
             set_screen_source,
             set_screen_hide_self,
+            set_live_meet,
             get_screen_settings,
             get_screen_status,
             set_transcribe_server,
@@ -2424,6 +2502,7 @@ fn main() {
             });
 
             spawn_transcribe_worker(app.handle().clone(), transcribe_rx);
+            live::spawn_worker(app.handle().clone());
             spawn_retention_worker(app.handle().clone());
             spawn_update_worker(app.handle().clone());
             Ok(())

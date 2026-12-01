@@ -2145,6 +2145,12 @@ async fn run_transcription(folder: Option<String>, base: String, app: AppHandle)
     if повторы > 0 {
         log::info!("{base}: из дорожки микрофона убрано {повторы} повторов речи собеседников");
     }
+    // Пока свой микрофон в Meet выключен, в звонок ничего не уходит. Повторы,
+    // которые `echo.rs` не узнал (искажены до неузнаваемости), остаются как
+    // раз здесь (см. `meet_names::drop_muted`).
+    if let Some(n) = meet_names::drop_muted_speech(&dir.join(format!("{base}.meta.json")), &mic_path, &mut mic) {
+        log::info!("{base}: из дорожки микрофона убрано {n} реплик при выключенном микрофоне Meet");
+    }
     // Имена собеседников из Google Meet, если расширение что-то видело в
     // секунды этой записи (см. `meet_names.rs`). Нет — «Собеседники (N)».
     if let Some(named) = meet_names::name_others(&dir.join(format!("{base}.meta.json")), &sys_path, &mut sys) {

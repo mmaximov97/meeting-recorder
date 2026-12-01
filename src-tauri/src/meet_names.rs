@@ -20,6 +20,11 @@
 //!
 //! Имя ставится только при явном перевесе (см. [`assign_names`]). Сомнение —
 //! прежнее «Собеседники (N)»: неверное имя в расшифровке хуже безымянного.
+//!
+//! Тем же путём расширение сообщает, включён ли свой микрофон в Meet. Пока он
+//! выключен, в звонок ничего не уходит, а микрофон ноутбука всё равно пишет —
+//! и без наушников слышит собеседников из динамиков. Такие реплики из дорожки
+//! микрофона убираются (см. [`drop_muted`]).
 
 use crate::transcribe::TrackResult;
 use chrono::{Duration as ChronoDuration, Local, TimeZone};
@@ -65,6 +70,13 @@ const MARGIN: f64 = 2.0;
 /// Реплика без конца считается до начала следующей, но не длиннее этого.
 const MAX_SEGMENT_SEC: f64 = 30.0;
 
+/// Реплика микрофона убирается, только если свой микрофон в Meet был выключен
+/// и за столько секунд до её начала, и через столько после конца. Часы записи
+/// и событий сшиты с точностью до долей секунды, расширение смотрит на кнопку
+/// раз в 250 мс, границы реплик у Whisper тоже неточны. А «да», сказанное
+/// сразу после включения микрофона, терять нельзя.
+const MUTED_GRACE_SEC: f64 = 1.5;
+
 /// Кто говорит в Meet в момент `t`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -73,6 +85,20 @@ pub struct State {
     /// Код встречи из адреса: `abc-defg-hij`.
     pub meeting: String,
     pub speaking: Vec<Speaker>,
+    /// Свой микрофон в Meet: `"on"` или `"off"`. Нет — расширение старое или
+    /// не нашло кнопку микрофона, и про него ничего не известно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic: Option<String>,
+}
+
+impl State {
+    fn mic_off(&self) -> Option<bool> {
+        match self.mic.as_deref() {
+            Some("off") => Some(true),
+            Some("on") => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +250,9 @@ fn sanitize(mut state: State, now_ms: i64) -> Option<State> {
         s.name = clean_name(&s.name);
         !s.name.is_empty() && !s.pid.is_empty() && s.pid.len() <= 256
     });
+    if state.mic_off().is_none() {
+        state.mic = None;
+    }
     Some(state)
 }
 
@@ -384,17 +413,17 @@ pub fn load_states(dir: &Path, start_ms: i64, end_ms: i64) -> Vec<State> {
     states
 }
 
-/// Состояния → отрезки подсветки собеседников в секундах от начала записи.
+/// Сколько длится каждое состояние, в секундах от начала записи.
 ///
 /// Состояние действует до следующего состояния той же встречи; если следующее
-/// пришло позже [`MAX_GAP_MS`] (или его нет), — только [`TAIL_MS`]. Своя плитка
-/// пропускается. Соседние отрезки одного имени склеиваются.
-pub fn intervals(states: &[State], start_ms: i64, len_ms: i64) -> Vec<Interval> {
+/// пришло позже [`MAX_GAP_MS`] (или его нет), — только [`TAIL_MS`]. Всё
+/// обрезается окном записи.
+fn timeline(states: &[State], start_ms: i64, len_ms: i64) -> Vec<(&State, f64, f64)> {
     let mut by_meeting: HashMap<&str, Vec<&State>> = HashMap::new();
     for s in states {
         by_meeting.entry(s.meeting.as_str()).or_default().push(s);
     }
-    let mut out: Vec<Interval> = Vec::new();
+    let mut out = Vec::new();
     for list in by_meeting.values_mut() {
         list.sort_by_key(|s| s.t);
         for (i, s) in list.iter().enumerate() {
@@ -404,12 +433,23 @@ pub fn intervals(states: &[State], start_ms: i64, len_ms: i64) -> Vec<Interval> 
             };
             let from = ((s.t - start_ms).max(0)) as f64 / 1000.0;
             let to = ((until - start_ms).min(len_ms)) as f64 / 1000.0;
-            if to <= from {
-                continue;
+            if to > from {
+                out.push((*s, from, to));
             }
-            for sp in s.speaking.iter().filter(|sp| !sp.is_self) {
-                out.push(Interval { name: sp.name.clone(), from, to });
-            }
+        }
+    }
+    out
+}
+
+/// Состояния → отрезки подсветки собеседников в секундах от начала записи.
+///
+/// Длительность состояний — как в [`timeline`]. Своя плитка пропускается.
+/// Соседние отрезки одного имени склеиваются.
+pub fn intervals(states: &[State], start_ms: i64, len_ms: i64) -> Vec<Interval> {
+    let mut out: Vec<Interval> = Vec::new();
+    for (s, from, to) in timeline(states, start_ms, len_ms) {
+        for sp in s.speaking.iter().filter(|sp| !sp.is_self) {
+            out.push(Interval { name: sp.name.clone(), from, to });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.from.total_cmp(&b.from)));
@@ -514,22 +554,134 @@ fn pick(spans: impl Iterator<Item = (f64, f64)>, intervals: &[Interval]) -> Opti
     (score >= MIN_SHARE * total && score >= MARGIN * second).then(|| best.to_string())
 }
 
+/// Отрезки записи (секунды от начала), когда свой микрофон в Meet был выключен.
+///
+/// Длительность состояний — как в [`timeline`]. Выключенным считается только
+/// время, про которое расширение прямо сообщило `"off"`: без сведений микрофон
+/// мог быть и включён. Если в те же секунды в другой вкладке Meet микрофон был
+/// включён, время не выключенное — там человек мог говорить.
+pub fn muted_spans(states: &[State], start_ms: i64, len_ms: i64) -> Vec<(f64, f64)> {
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    for (s, from, to) in timeline(states, start_ms, len_ms) {
+        match s.mic_off() {
+            Some(true) => off.push((from, to)),
+            Some(false) => on.push((from, to)),
+            None => {}
+        }
+    }
+    subtract(join(off), &join(on))
+}
+
+/// Отсортировать и склеить касающиеся отрезки.
+fn join(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (from, to) in spans {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Отрезки `spans` за вычетом `holes` (оба отсортированы и склеены).
+fn subtract(spans: Vec<(f64, f64)>, holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (mut from, to) in spans {
+        for &(h_from, h_to) in holes {
+            if h_to <= from || h_from >= to {
+                continue;
+            }
+            if h_from > from {
+                out.push((from, h_from));
+            }
+            from = h_to;
+            if from >= to {
+                break;
+            }
+        }
+        if from < to {
+            out.push((from, to));
+        }
+    }
+    out
+}
+
+/// Убрать из дорожки микрофона реплики, сказанные при выключенном микрофоне
+/// Meet. Возвращает, сколько убрано.
+///
+/// В звонок они не ушли, а без наушников это чаще всего собеседники из
+/// динамиков, расслышанные так криво, что `echo.rs` их не узнаёт: «The Cerrito
+/// one…» вместо «The Corrigo one…». Реплика убирается, только если микрофон
+/// был выключен всё её время с запасом [`MUTED_GRACE_SEC`] по краям. Звук не
+/// трогается: ошибётся расширение — запись расшифровывается заново.
+pub fn drop_muted(mic: &mut TrackResult, muted: &[(f64, f64)]) -> usize {
+    if muted.is_empty() || mic.segments.is_empty() {
+        return 0;
+    }
+    // Конец — свой от сервера, без ограничения длины: длинная реплика, у
+    // которой выключенной была только первая половина, остаётся.
+    let ends: Vec<f64> = spans(mic)
+        .into_iter()
+        .zip(&mic.segments)
+        .map(|((_, capped), s)| s.end.filter(|&e| e > s.start).unwrap_or(capped))
+        .collect();
+    let silenced: Vec<bool> = mic
+        .segments
+        .iter()
+        .zip(ends)
+        .map(|(s, end)| {
+            muted.iter().any(|&(from, to)| from <= s.start - MUTED_GRACE_SEC && to >= end + MUTED_GRACE_SEC)
+        })
+        .collect();
+    let before = mic.segments.len();
+    let mut flags = silenced.into_iter();
+    mic.segments.retain(|_| !flags.next().unwrap_or(false));
+    let dropped = before - mic.segments.len();
+    // Сплошной текст без сегментов `merge_markdown` пишет хвостовым блоком —
+    // как и в `echo.rs`, он вернул бы всё убранное.
+    if dropped > 0 && mic.segments.is_empty() {
+        mic.text.clear();
+    }
+    dropped
+}
+
+/// Когда шла запись: начало и длина в миллисекундах. Конец — `ended_ms` из
+/// `.meta.json`, длина — по WAV.
+fn recording_window(meta_path: &Path, wav: &Path) -> Option<(i64, i64)> {
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(meta_path).ok()?).ok()?;
+    let ended_ms = meta.get("ended_ms")?.as_i64()?;
+    let bytes = std::fs::metadata(wav).ok()?.len();
+    let len_ms = (bytes.saturating_sub(crate::WAV_HEADER_BYTES) / (crate::WAV_BYTES_PER_SEC / 1000)) as i64;
+    Some((ended_ms - len_ms, len_ms))
+}
+
 /// Всё вместе для одной записи: когда она шла (`ended_ms` из `.meta.json` и
 /// длина системной WAV), что показывал Meet в эти секунды, кого как назвать.
 /// `None` — сопоставлять не с чем (старая запись без `ended_ms`, расширения
 /// нет, Meet в это время не был открыт).
 pub fn name_others(meta_path: &Path, system_wav: &Path, track: &mut TrackResult) -> Option<usize> {
-    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(meta_path).ok()?).ok()?;
-    let ended_ms = meta.get("ended_ms")?.as_i64()?;
-    let bytes = std::fs::metadata(system_wav).ok()?.len();
-    let len_ms = (bytes.saturating_sub(crate::WAV_HEADER_BYTES) / (crate::WAV_BYTES_PER_SEC / 1000)) as i64;
-    let start_ms = ended_ms - len_ms;
-    let states = load_states(&events_dir()?, start_ms, ended_ms);
+    let (start_ms, len_ms) = recording_window(meta_path, system_wav)?;
+    let states = load_states(&events_dir()?, start_ms, start_ms + len_ms);
     let found = intervals(&states, start_ms, len_ms);
     if found.is_empty() {
         return None;
     }
     Some(assign_names(track, &found))
+}
+
+/// Всё вместе для дорожки микрофона одной записи: убрать сказанное при
+/// выключенном микрофоне Meet. `None` — расширение в секунды записи не
+/// сообщало, что микрофон выключен.
+pub fn drop_muted_speech(meta_path: &Path, mic_wav: &Path, mic: &mut TrackResult) -> Option<usize> {
+    let (start_ms, len_ms) = recording_window(meta_path, mic_wav)?;
+    let states = load_states(&events_dir()?, start_ms, start_ms + len_ms);
+    let muted = muted_spans(&states, start_ms, len_ms);
+    if muted.is_empty() {
+        return None;
+    }
+    Some(drop_muted(mic, &muted))
 }
 
 #[cfg(test)]
@@ -545,7 +697,20 @@ mod tests {
                 .iter()
                 .map(|n| Speaker { pid: format!("id-{n}"), name: n.to_string(), is_self: false })
                 .collect(),
+            mic: None,
         }
+    }
+
+    fn мик(t: i64, состояние: &str) -> State {
+        State { mic: Some(состояние.into()), ..сост(t, &[]) }
+    }
+
+    fn моя(start: f64, end: f64, text: &str) -> Segment {
+        Segment { start, label: Label::Owner, text: text.into(), speaker: None, end: Some(end), name: None }
+    }
+
+    fn тексты(t: &TrackResult) -> Vec<&str> {
+        t.segments.iter().map(|s| s.text.as_str()).collect()
     }
 
     fn реплика(start: f64, end: f64, голос: Option<&str>) -> Segment {
@@ -853,5 +1018,81 @@ mod tests {
         let mut t = дорожка(vec![реплика(0.0, 3.0, Some("SPEAKER_00"))]);
         assert_eq!(assign_names(&mut t, &[]), 0);
         assert_eq!(имена(&t), vec![None]);
+    }
+
+    // ---- свой микрофон в Meet ----
+
+    #[test]
+    fn состояние_микрофона_сохраняется_только_известное() {
+        let now = 1_764_000_000_000;
+        let сообщение_с = |mic: &str| format!(r#"{{"type":"state","t":{now},"meeting":"m","speaking":[],"mic":{mic}}}"#);
+        let Handled::Store(s) = handle(сообщение_с(r#""off""#).as_bytes(), now) else { panic!() };
+        assert_eq!(s.mic.as_deref(), Some("off"));
+        let Handled::Store(s) = handle(сообщение_с(r#""сломано""#).as_bytes(), now) else { panic!() };
+        assert_eq!(s.mic, None, "непонятное значение — ничего не известно");
+        let Handled::Store(s) = handle(сообщение_с("null").as_bytes(), now) else { panic!() };
+        assert_eq!(s.mic, None, "расширение не нашло кнопку");
+    }
+
+    #[test]
+    fn строки_старого_расширения_читаются_и_пишутся_как_раньше() {
+        let s: State = serde_json::from_str(r#"{"t":1,"meeting":"m","speaking":[]}"#).unwrap();
+        assert_eq!(s.mic, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("mic"));
+    }
+
+    #[test]
+    fn выключенный_микрофон_длится_до_включения() {
+        let states = [мик(1_000, "off"), мик(6_000, "off"), мик(9_000, "on"), мик(12_000, "off"), сост(14_000, &[])];
+        assert_eq!(muted_spans(&states, 0, 60_000), vec![(1.0, 9.0), (12.0, 14.0)]);
+    }
+
+    #[test]
+    fn без_сведений_микрофон_не_считается_выключенным() {
+        // Старое расширение, затем пропал пульс: выключенным знаем только 1–2 с.
+        let states = [сост(0, &[]), мик(1_000, "off"), мик(60_000, "on")];
+        assert_eq!(muted_spans(&states, 0, 120_000), vec![(1.0, 2.0)]);
+    }
+
+    #[test]
+    fn включённый_микрофон_в_другой_вкладке_перевешивает() {
+        let mut другая = мик(4_000, "on");
+        другая.meeting = "xyz-abcd-efg".into();
+        let states = [мик(0, "off"), другая, мик(5_000, "off"), мик(10_000, "on")];
+        assert_eq!(muted_spans(&states, 0, 60_000), vec![(0.0, 4.0), (5.0, 10.0)]);
+    }
+
+    #[test]
+    fn сказанное_при_выключенном_микрофоне_убирается() {
+        let mut t = дорожка(vec![
+            моя(10.0, 14.0, "The Cerrito one is with how people grew up"),
+            моя(31.0, 32.0, "Yep, I can take it."),
+            моя(40.0, 45.0, "our time zone here"),
+        ]);
+        t.text = "весь текст".into();
+        // Выключен 0–30.5 и 35–60: «Yep» сказано через полсекунды после включения.
+        assert_eq!(drop_muted(&mut t, &[(0.0, 30.5), (35.0, 60.0)]), 2);
+        assert_eq!(тексты(&t), ["Yep, I can take it."]);
+        assert!(!t.text.is_empty());
+    }
+
+    #[test]
+    fn реплика_у_края_выключенного_микрофона_остаётся() {
+        let mut t = дорожка(vec![моя(0.5, 3.0, "сказал и выключил"), моя(20.0, 29.0, "включил и сказал")]);
+        assert_eq!(drop_muted(&mut t, &[(3.5, 28.0)]), 0);
+    }
+
+    #[test]
+    fn длинная_реплика_с_включённым_концом_остаётся() {
+        let mut t = дорожка(vec![моя(5.0, 50.0, "долго")]);
+        assert_eq!(drop_muted(&mut t, &[(0.0, 40.0)]), 0, "конец реплики — при включённом микрофоне");
+    }
+
+    #[test]
+    fn убрано_всё_и_хвостовой_текст_не_возвращается() {
+        let mut t = дорожка(vec![моя(10.0, 12.0, "чужое")]);
+        t.text = "чужое".into();
+        assert_eq!(drop_muted(&mut t, &[(0.0, 60.0)]), 1);
+        assert!(t.text.is_empty());
     }
 }

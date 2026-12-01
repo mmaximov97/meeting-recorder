@@ -148,6 +148,66 @@ pub fn attribute(
     (с_микрофоном, busy)
 }
 
+/// Идёт ли звонок Meet на этом опросе и почему.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeetCall {
+    No,
+    /// Расширение видит звонок.
+    Seen,
+    /// Расширение молчит, но браузер, в котором звонок шёл, держит микрофон.
+    HeldByMic(String),
+}
+
+impl MeetCall {
+    pub fn on(&self) -> bool {
+        *self != MeetCall::No
+    }
+}
+
+/// Звонок Meet начинается по расширению, а кончается, когда браузер отпустил
+/// микрофон, — как у Zoom.
+///
+/// 01.12.2026 расширение 76 с не видело на странице ни одной плитки участника
+/// (Meet перестроил экран) и молчало. Через 15 с `call_in_progress` погас,
+/// через минуту терпения гейта запись встала — за 7 с до того, как человек
+/// включил микрофон и ответил. Chrome всё это время держал микрофон: звонок
+/// шёл. Расширение смотрит на разметку страницы, и такие паузы у него будут
+/// ещё; микрофон браузера отпускается только с концом звонка.
+///
+/// Начать звонок одним микрофоном браузера по-прежнему нельзя (голосовой
+/// поиск, диктовка — см. [`attribute`]): защёлка взводится, только пока
+/// расширение звонок видит, и снимается, как только тот браузер отпустил
+/// микрофон.
+#[derive(Debug, Default)]
+pub struct MeetLatch {
+    browser: Option<String>,
+}
+
+impl MeetLatch {
+    /// `extension` — расширение видит звонок (`meet_names::call_in_progress`).
+    pub fn step(&mut self, extension: bool, holders: &[InputHolder]) -> MeetCall {
+        if extension {
+            if let Some(h) = holders.iter().find(|h| is_browser(&h.app)) {
+                self.browser = Some(h.app.clone());
+            }
+            return MeetCall::Seen;
+        }
+        match self.browser.take() {
+            Some(b) if holders.iter().any(|h| h.app == b) => {
+                self.browser = Some(b.clone());
+                MeetCall::HeldByMic(b)
+            }
+            _ => MeetCall::No,
+        }
+    }
+
+    /// Взведена ли: тогда держателей микрофона надо спрашивать, даже когда
+    /// расширение молчит и звонилок не видно.
+    pub fn armed(&self) -> bool {
+        self.browser.is_some()
+    }
+}
+
 /// Без полей: `sysinfo::System::refresh_processes` требует `&mut self`, а
 /// `MeetingDetector::poll` даёт только `&self` — хранить `System` между
 /// опросами и мутировать его через `RefCell` ради этого не стоит: пришлось
@@ -396,6 +456,61 @@ mod tests {
         );
         assert!(busy);
         assert_eq!(имена(&сессии), ["zoom.us", "Google Meet"]);
+    }
+
+    /// Ровно 01.12.2026: расширение 76 с не видело плиток и молчало, Chrome
+    /// всё это время держал микрофон. Звонок обязан идти дальше.
+    #[test]
+    fn meet_держится_микрофоном_браузера_пока_расширение_молчит() {
+        let chrome = [держит(20, "Google Chrome")];
+        let mut защёлка = MeetLatch::default();
+        assert_eq!(защёлка.step(true, &chrome), MeetCall::Seen);
+        for опрос in 0..38 {
+            assert_eq!(
+                защёлка.step(false, &chrome),
+                MeetCall::HeldByMic("Google Chrome".into()),
+                "опрос {опрос}: расширение молчит, а Chrome держит микрофон — звонок идёт"
+            );
+        }
+        assert_eq!(защёлка.step(true, &chrome), MeetCall::Seen, "расширение вернулось");
+    }
+
+    /// Конец звонка — браузер отпустил микрофон. После этого его новый захват
+    /// без расширения звонком не считается: защёлка снята.
+    #[test]
+    fn браузер_отпустил_микрофон_и_звонок_кончился() {
+        let chrome = [держит(20, "Google Chrome")];
+        let mut защёлка = MeetLatch::default();
+        защёлка.step(true, &chrome);
+        assert_eq!(защёлка.step(false, &[]), MeetCall::No);
+        assert_eq!(защёлка.step(false, &chrome), MeetCall::No, "диктовка после звонка — не звонок");
+    }
+
+    /// Без звонка, который видело расширение, браузер с микрофоном — не повод
+    /// (голосовой поиск, диктовка). Защёлка этого не меняет.
+    #[test]
+    fn без_расширения_браузер_с_микрофоном_звонок_не_начинает() {
+        let mut защёлка = MeetLatch::default();
+        assert_eq!(защёлка.step(false, &[держит(20, "Google Chrome")]), MeetCall::No);
+    }
+
+    /// Mute в Meet может отпустить микрофон, пока расширение звонок видит:
+    /// защёлка остаётся за браузером, в котором звонок шёл.
+    #[test]
+    fn mute_при_живом_расширении_не_снимает_защёлку() {
+        let chrome = [держит(20, "Google Chrome")];
+        let mut защёлка = MeetLatch::default();
+        защёлка.step(true, &chrome);
+        assert_eq!(защёлка.step(true, &[]), MeetCall::Seen);
+        assert_eq!(защёлка.step(false, &chrome), MeetCall::HeldByMic("Google Chrome".into()));
+    }
+
+    /// Микрофон держит другой браузер — это не тот звонок.
+    #[test]
+    fn другой_браузер_с_микрофоном_звонок_не_продлевает() {
+        let mut защёлка = MeetLatch::default();
+        защёлка.step(true, &[держит(20, "Google Chrome")]);
+        assert_eq!(защёлка.step(false, &[держит(30, "Arc")]), MeetCall::No);
     }
 
     #[test]

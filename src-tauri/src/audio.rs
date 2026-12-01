@@ -1062,27 +1062,35 @@ impl Detect {
 /// `detector::macos::attribute`). Возвращает сессии (звонок с микрофоном
 /// первым — по нему называется запись), сам сигнал и сводку для журнала.
 ///
-/// К Core Audio обращается, только когда есть кому звонить: открыта звонилка
-/// или расширение видит звонок Meet. В простое — ни одного вызова.
+/// К Core Audio обращается, только когда есть кому звонить: открыта звонилка,
+/// расширение видит звонок Meet или звонок Meet ещё держится микрофоном
+/// браузера (`MeetLatch`). В простое — ни одного вызова.
 #[cfg(target_os = "macos")]
 fn meeting_on_mic(
     det: &MacDetector,
     me: u32,
     running: Vec<MicSession>,
+    latch: &mut meeting_recorder::detector::macos::MeetLatch,
 ) -> Result<(Vec<MicSession>, bool, String), DetectError> {
-    let meet_call = crate::meet_names::events_dir()
+    use meeting_recorder::detector::macos::MeetCall;
+    let extension = crate::meet_names::events_dir()
         .is_some_and(|d| crate::meet_names::call_in_progress(&d, chrono::Local::now().timestamp_millis()));
-    if running.is_empty() && !meet_call {
+    if running.is_empty() && !extension && !latch.armed() {
         return Ok((running, false, String::new()));
     }
     let holders = det.input_holders(me)?;
+    let meet = latch.step(extension, &holders);
     let сводка = format!(
         "открыты {:?}, микрофон держат {:?}, звонок Meet: {}",
         running.iter().map(|s| s.process_name.as_str()).collect::<Vec<_>>(),
         holders.iter().map(|h| h.app.as_str()).collect::<Vec<_>>(),
-        if meet_call { "идёт" } else { "нет" },
+        match &meet {
+            MeetCall::No => "нет".to_string(),
+            MeetCall::Seen => "идёт".to_string(),
+            MeetCall::HeldByMic(b) => format!("идёт (расширение молчит, микрофон держит {b})"),
+        },
     );
-    let (sessions, busy) = meeting_recorder::detector::macos::attribute(running, &holders, meet_call);
+    let (sessions, busy) = meeting_recorder::detector::macos::attribute(running, &holders, meet.on());
     Ok((sessions, busy, сводка))
 }
 
@@ -1187,6 +1195,9 @@ pub fn run(
     let me = std::process::id();
     // Память детекта между опросами живёт здесь целиком — см. докблок `Detect`.
     let mut detect = Detect::default();
+    // Звонок Meet живёт, пока браузер держит микрофон, — см. докблок `MeetLatch`.
+    #[cfg(target_os = "macos")]
+    let mut meet_latch = meeting_recorder::detector::macos::MeetLatch::default();
     // Слежка за записью «Зайти и записать» — см. докблок `MeetingWatch`.
     let mut watch = MeetingWatch::default();
     let mut active: Option<MicSession> = None;
@@ -1214,6 +1225,9 @@ pub fn run(
             // неё гейт всё равно вернёт пустой список, и ответ ничего бы не
             // изменил. В простое без Zoom/Teams/Slack/Discord к Core Audio
             // этот цикл не обращается вовсе.
+            #[cfg(target_os = "macos")]
+            let polled = det.poll().and_then(|running| meeting_on_mic(&det, me, running, &mut meet_latch));
+            #[cfg(not(target_os = "macos"))]
             let polled = det.poll().and_then(|running| meeting_on_mic(&det, me, running));
             match polled {
                 Ok((sessions, busy, сводка)) => {
@@ -2052,6 +2066,55 @@ mod tests {
         }
         // 09:30: человек зашёл в звонок — Zoom взял микрофон.
         взвести(&mut d, 7);
+    }
+
+    /// **Регресс 01.12.2026.** Запись Meet встала посреди звонка: расширение
+    /// 76 с (38 опросов) молчало, Chrome всё это время держал микрофон, открыт
+    /// Slack. Сначала та же последовательность без защёлки — чтобы тест
+    /// доказывал, что воспроизводит тот обрыв, — потом с ней.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn запись_meet_не_встаёт_когда_расширение_замолкает_посреди_звонка() {
+        use meeting_recorder::detector::macos::{attribute, InputHolder, MeetLatch};
+
+        fn slack() -> Vec<MicSession> {
+            vec![MicSession { pid: 10, process_name: "Slack".into() }]
+        }
+        let chrome = vec![InputHolder { pid: 20, app: "Google Chrome".into() }];
+        // Звонок идёт, потом расширение молчит 76 с, потом снова видит звонок.
+        let сценарий: Vec<bool> = [vec![true; 100], vec![false; 38], vec![true; 10]].concat();
+
+        // Без защёлки: звонок Meet = только сигнал расширения.
+        let mut d = Detect::default();
+        let события: Vec<_> = сценарий
+            .iter()
+            .filter_map(|&расширение| {
+                let (sessions, busy) = attribute(slack(), &chrome, расширение);
+                d.step(sessions, busy, ЧУЖОЙ_ME).1
+            })
+            .collect();
+        assert!(
+            события.contains(&Event::SessionGone),
+            "без защёлки сценарий обязан ронять запись, иначе он не тот: {события:?}"
+        );
+
+        // С защёлкой.
+        let mut d = Detect::default();
+        let mut защёлка = MeetLatch::default();
+        let mut опрос = |d: &mut Detect, расширение: bool, держат: &[InputHolder]| {
+            let meet = защёлка.step(расширение, держат);
+            let (sessions, busy) = attribute(slack(), держат, meet.on());
+            d.step(sessions, busy, ЧУЖОЙ_ME).1
+        };
+        let события: Vec<_> = сценарий.iter().filter_map(|&расширение| опрос(&mut d, расширение, &chrome)).collect();
+        assert_eq!(события, [Event::SessionAppeared], "звонок один, от начала до конца сценария");
+
+        // Конец звонка: Chrome отпустил микрофон, расширение молчит. Запись
+        // встаёт после обычной минуты терпения, не позже.
+        for н in 1..MAC_FREE_POLLS_BEFORE_DROP {
+            assert_eq!(опрос(&mut d, false, &[]), None, "опрос {н}: ещё терпим");
+        }
+        assert_eq!(опрос(&mut d, false, &[]), Some(Event::SessionGone));
     }
 
     /// Гвоздь задачи: открытая звонилка без чужого захвата микрофона — это

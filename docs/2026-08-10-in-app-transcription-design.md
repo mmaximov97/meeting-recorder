@@ -46,7 +46,8 @@ pub struct Config {
 ```
 POST {gateway}/v1/audio/transcriptions/async
   Authorization: Bearer {key}
-  multipart/form-data: file=<wav>, language=ru, model=Systran/faster-whisper-large-v3, diarize=true
+  multipart/form-data: file=<wav>, model=Systran/faster-whisper-large-v3, diarize=true
+  (без language: язык Whisper определяет сам; с language=ru английская речь переводилась, 01.12.2026)
   → 202 { "id": "..." }
 
 GET {gateway}/v1/jobs/{id}

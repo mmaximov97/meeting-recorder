@@ -245,6 +245,16 @@ pub fn parse_job_response(body: &str, label: Label) -> Result<JobOutcome, Transc
     }
 }
 
+/// Поля задачи на шлюзе, кроме самого файла.
+///
+/// `language` нет намеренно: Whisper тогда сам определяет язык. Раньше здесь
+/// стояло `language=ru`, и Whisper не узнавал английскую речь, а переводил её
+/// на русский — у созвона на английском расшифровка выходила переводом, с
+/// «Продолжение следует…» на паузах. Определение выдерживает и дорожку,
+/// которая начинается с долгой тишины (проверено на шлюзе 01.12.2026).
+const SUBMIT_FIELDS: &[(&str, &str)] =
+    &[("model", "Systran/faster-whisper-large-v3"), ("diarize", "true")];
+
 /// Отправить дорожку и вернуть id задачи.
 ///
 /// Отдельно от ожидания именно ради отмены: id нужен снаружи сразу, а не
@@ -269,11 +279,9 @@ pub async fn submit(
         .await?
         .file_name(file_name)
         .mime_str("audio/wav")?;
-    let form = reqwest::multipart::Form::new()
-        .part("file", part)
-        .text("language", "ru")
-        .text("model", "Systran/faster-whisper-large-v3")
-        .text("diarize", "true");
+    let form = SUBMIT_FIELDS
+        .iter()
+        .fold(reqwest::multipart::Form::new().part("file", part), |f, (k, v)| f.text(*k, *v));
 
     let submit_url = format!("{gateway}/v1/audio/transcriptions/async");
     let resp = client.post(&submit_url).bearer_auth(key).multipart(form).send().await?;
@@ -640,6 +648,12 @@ pub fn merge_plain(mic: &TrackResult, system: &TrackResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn язык_шлюзу_не_навязывается() {
+        assert!(SUBMIT_FIELDS.iter().all(|(k, _)| *k != "language"));
+        assert!(SUBMIT_FIELDS.contains(&("diarize", "true")));
+    }
 
     #[test]
     fn ответ_succeeded_с_сегментами_даёт_result_с_нужной_меткой() {
